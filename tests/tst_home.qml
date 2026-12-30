@@ -1,0 +1,144 @@
+// Offscreen Qt Quick Test for Model.js and HomeState.qml (runs headless without omarchy-shell).
+import QtQuick
+import QtTest
+import ".."
+import "../Model.js" as Model
+
+TestCase {
+  name: "OmarchyHome"
+
+  Component { id: stateComp; HomeState {} }
+  property var ctrl
+  property var commands
+  property var startGens
+  property int stopCount
+  property var scryptedCalls
+
+  function init() {
+    commands = []
+    startGens = []
+    stopCount = 0
+    scryptedCalls = []
+    ctrl = createTemporaryObject(stateComp, this)
+    ctrl.bridgeCommand.connect(function(cmd) { commands = commands.concat([cmd]) })
+    ctrl.bridgeStartRequested.connect(function(gen) { startGens = startGens.concat([gen]) })
+    ctrl.bridgeStopRequested.connect(function() { stopCount++ })
+    ctrl.scryptedPipRequested.connect(function(name) { scryptedCalls = scryptedCalls.concat([name]) })
+  }
+
+  function test_sanitize_neutralizes_markup_tracker_and_bidi() {
+    var payload = 'Hallway <img src="https://example.invalid/px"> <b>Lamp</b>\u202e\n\x07'
+    var clean = Model.sanitizePlainText(payload, 80)
+    compare(clean.indexOf("<"), -1)
+    compare(clean.indexOf(">"), -1)
+    compare(clean.indexOf("img"), -1)
+    compare(clean, "Hallway Lamp")
+
+    var tip = Model.sanitizeTooltip("Living & <script>alert(1)</script> Room")
+    compare(tip.indexOf("<"), -1)
+    compare(tip.indexOf("&"), -1)
+    verify(tip.indexOf("Living") >= 0)
+  }
+
+  function test_url_pin_and_provider_id_validation() {
+    verify(Model.isValidProviderId("keel"))
+    verify(Model.isValidProviderId("ha-main_1"))
+    verify(!Model.isValidProviderId("Bad Id"))
+    verify(!Model.isValidProviderId(""))
+
+    verify(Model.isValidUrlDraft("https://192.0.2.10:7421"))
+    verify(Model.isValidUrlDraft("https://ha.example"))
+    verify(!Model.isValidUrlDraft("https://user:pass@192.0.2.10:7421"))
+    verify(!Model.isValidUrlDraft("https://192.0.2.10:7421?token=x"))
+    verify(!Model.isValidUrlDraft("javascript:alert(1)"))
+
+    verify(Model.isValidTlsPinDraft(""))
+    verify(Model.isValidTlsPinDraft("sha256:" + "a".repeat(64)))
+    verify(!Model.isValidTlsPinDraft("deadbeef"))
+  }
+
+  function test_on_demand_zero_idle_lifecycle_and_generation_fencing() {
+    compare(ctrl.bridgeRunning, false)
+    ctrl.panelOpened()
+    compare(ctrl.bridgeRunning, true)
+    compare(startGens, [1])
+
+    // Stale generation (0) or wrong protocolVersion must be rejected.
+    compare(ctrl.handleBridgeEvent({ protocolVersion: 1, generation: 0, ev: "phase", phase: "connected" }), false)
+    compare(ctrl.handleBridgeEvent({ protocolVersion: 99, generation: 1, ev: "phase", phase: "connected" }), false)
+    compare(ctrl.phase, "idle")
+
+    // Current generation event is accepted.
+    compare(ctrl.handleBridgeEvent({ protocolVersion: 1, generation: 1, ev: "phase", phase: "connected" }), true)
+    compare(ctrl.phase, "connected")
+
+    // Closing panel stops bridge when idle under on-demand mode.
+    ctrl.panelClosed()
+    ctrl.stopIfIdle()
+    compare(stopCount, 1)
+    compare(ctrl.bridgeRunning, false)
+
+    // Persistent mode keeps bridge alive across panel close.
+    ctrl.applyConfigPayload({
+      connectionMode: "persistent",
+      demoMode: true,
+      providers: [],
+      favorites: [],
+      hiddenEntities: [],
+      barPinnedEntities: [],
+      cameras: { mode: "off", refreshSeconds: 5 }
+    })
+    compare(ctrl.bridgeRunning, true)
+    ctrl.stopIfIdle()
+    compare(ctrl.bridgeRunning, true)
+  }
+
+  function test_privileged_two_step_confirm_and_session_locked_guardrail() {
+    ctrl.loadPreviewMock()
+    ctrl.bridgeRunning = true
+
+    // First toggle on privileged lock asks for confirmation instead of writing immediately.
+    compare(ctrl.toggleEntity("demo:front_door_lock", false), false)
+    compare(ctrl.pendingConfirmUid, "demo:front_door_lock")
+    compare(commands.length, 0)
+
+    // While session is locked, even a confirmed unlock is blocked.
+    ctrl.sessionLocked = true
+    compare(ctrl.toggleEntity("demo:front_door_lock", true), false)
+    compare(ctrl.errorCode, "errorSessionLocked")
+    compare(commands.length, 0)
+
+    // Once unlocked, confirmed toggle sends command and clears pendingConfirmUid.
+    ctrl.sessionLocked = false
+    compare(ctrl.toggleEntity("demo:front_door_lock", true), true)
+    compare(ctrl.pendingConfirmUid, "")
+    compare(commands.length, 1)
+    compare(commands[0].op, "set_entity")
+    compare(commands[0].patch.locked, false)
+  }
+
+  function test_scrypted_handoff_sanitizes_camera_name_and_preview_mock_is_pure() {
+    ctrl.loadPreviewMock()
+    compare(ctrl.entities.length, 4)
+    compare(ctrl.scenes.length, 2)
+    compare(ctrl.activeCount, 3)
+    compare(startGens.length, 0)
+    compare(commands.length, 0)
+
+    verify(ctrl.launchScryptedPip('Front <img src=x> Door'))
+    compare(scryptedCalls, ["Front Door"])
+  }
+
+  function test_grouping_and_filtering() {
+    ctrl.loadPreviewMock()
+    var favSections = Model.filterAndGroupEntities(ctrl.entities, ["demo:office_desk_lamp"], [], "favorites", "", "room")
+    compare(favSections.length, 1)
+    compare(favSections[0].entities.length, 1)
+    compare(favSections[0].entities[0].uid, "demo:office_desk_lamp")
+
+    var roomSections = Model.filterAndGroupEntities(ctrl.entities, [], [], "rooms", "office", "room")
+    compare(roomSections.length, 1)
+    compare(roomSections[0].title, "Office")
+    compare(roomSections[0].entities.length, 2)
+  }
+}

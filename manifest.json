@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "studio.bulkhead.home",
+  "name": "Home",
+  "version": "0.1.0",
+  "author": "Bulkhead Studio",
+  "license": "MIT",
+  "description": "Declarative, local-first smart-home control for Omarchy supporting Keel (Apple Home parity), Home Assistant, and hybrid multi-backend setups.",
+  "aliases": [
+    "home",
+    "keel",
+    "home assistant",
+    "hass",
+    "smart home"
+  ],
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Home",
+    "description": "Control Keel and Home Assistant devices, rooms, scenes, and presence from the Omarchy bar.",
+    "category": "Home",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

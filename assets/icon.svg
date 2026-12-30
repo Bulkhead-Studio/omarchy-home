@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="home-icon-title">
+  <title id="home-icon-title">Omarchy Home</title>
+  <!-- Architectural roofline enclosing a Keel/HA dual-node control spine. Edge stroke keeps tile crisp on dark UI. -->
+  <defs>
+    <linearGradient id="roof-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f2ede4"/>
+      <stop offset="100%" stop-color="#c9c2b6"/>
+    </linearGradient>
+    <linearGradient id="emerald-beam" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5cc9b0"/>
+      <stop offset="100%" stop-color="#3f9972"/>
+    </linearGradient>
+    <radialGradient id="hearth-glow" cx="50%" cy="55%" r="48%">
+      <stop offset="0%" stop-color="#e8b86d" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#e8b86d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Bulkhead Studio rounded dark tile -->
+  <rect x="4" y="4" width="504" height="504" rx="114" fill="#0e1118" stroke="#2b3240" stroke-width="8"/>
+  <circle cx="256" cy="286" r="144" fill="url(#hearth-glow)"/>
+
+  <!-- Clean geometric house frame -->
+  <path d="M 96 244 L 256 108 L 416 244" fill="none" stroke="url(#roof-stroke)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 142 222 L 142 386 Q 142 404 160 404 L 352 404 Q 370 404 370 386 L 370 222" fill="#151b26" stroke="url(#roof-stroke)" stroke-width="24" stroke-linejoin="round"/>
+
+  <!-- Declarative toggle spine inside the house -->
+  <rect x="192" y="256" width="128" height="54" rx="27" fill="#0d121c" stroke="url(#emerald-beam)" stroke-width="14"/>
+  <circle cx="292" cy="283" r="16" fill="#e8b86d"/>
+
+  <!-- Dual-backend anchor dots (Keel + Home Assistant parity) -->
+  <circle cx="218" cy="352" r="11" fill="#3f9972"/>
+  <circle cx="256" cy="352" r="11" fill="#e8b86d"/>
+  <circle cx="294" cy="352" r="11" fill="#5cc9b0"/>
+</svg>

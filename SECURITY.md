@@ -1,0 +1,14 @@
+# Security
+
+Use [private vulnerability reporting](https://github.com/Bulkhead-Studio/omarchy-home/security/advisories/new) for sensitive reports. Omit server addresses, bearer/OAuth tokens, TLS pins, device serials, and desktop captures.
+
+## Trust boundary and handling
+
+Omarchy loads shell plugins unsandboxed inside `omarchy-shell`. Review [Service.qml](Service.qml), [BarWidget.qml](BarWidget.qml), [bridge.py](bridge.py), [home_keel.py](home_keel.py), and [home_ha.py](home_ha.py) before enabling or updating.
+
+- **Keyring-only credentials:** Keel `role = "display"` bearer tokens and Home Assistant OAuth refresh tokens / long-lived access tokens are passed to `bridge.py` over stdin only and stored in the desktop keyring (`secret-tool`, `service=omarchy-home`) scoped by `(provider_id, normalized_origin)`. `~/.config/omarchy/home.toml` stores only declarative topology, URLs, TLS pins, and UI preferences (mode `0600`, zero tokens).
+- **Keel transport (ADR-056):** LAN HTTPS (`:7421`) enforces exact leaf-certificate SHA-256 pinning verified in constant time (`hmac.compare_digest` over DER leaf bytes). Cleartext `http://` is permitted strictly for loopback (`127.0.0.1` / `[::1]`). Use a scoped `[[clients]]` (`role = "display"`) token — never a Keel MCP or controller token.
+- **Home Assistant transport:** System-CA HTTPS verification is enabled by default; cleartext `http://` / `ws://` requires explicit opt-in with visible token-exposure warning. Optional `local_url` is attempted only when `trusted_networks` is configured and matches the active Wi-Fi SSID via `nmcli` (fail-closed on missing `nmcli`, errors, Ethernet, or mismatch).
+- **Privileged entity guardrails:** Locks, garage doors, and security systems require explicit two-step confirmation in the UI, refuse execution while `bar.shell.sessionLocked` is active, and defer to Keel's server-side `allow_privileged_entities` policy.
+- **Untrusted server text & bounds:** Every plugin-owned `Text` enforces `Text.PlainText` (zero `AutoText` / `RichText`), and tooltips/notifications strip control characters, BiDi overrides, and markup tags. Every NDJSON command/event carries protocol version and connection `generation` fencing, and HTTP/SSE/WS frames, entity collections, and optional HA tmpfs stills (`$XDG_RUNTIME_DIR/omarchy-home`, mode `0600`) are strictly size- and time-bounded.
+- **Side-by-side optional cameras (zero video decoders):** Cameras default to `off`. In `scrypted-handoff` mode, Keel room camera entries invoke `omarchy-shell studio.bulkhead.scrypted pip <name>` via argv arrays (no shell interpolation, zero duplicated streaming stack). In `stills` mode, Home Assistant `/api/camera_proxy` JPEG stills refresh only while the panel is open, are written atomically (`0600`) to `$XDG_RUNTIME_DIR/omarchy-home`, and clear on close; `QtWebEngine` and `QtMultimedia` are forbidden inside `omarchy-shell`.
