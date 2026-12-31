@@ -513,16 +513,7 @@ def config_for_ui(cfg: dict[str, Any], keyring: "KeyringStore") -> dict[str, Any
             "refreshSeconds": int((cfg.get("cameras") or {}).get("refresh_seconds", 5)),
         },
         "providers": providers_ui,
-        "scryptedInstalled": is_scrypted_plugin_installed(),
     }
-
-
-def is_scrypted_plugin_installed() -> bool:
-    plugins_dir = xdg_config_home() / "omarchy" / "plugins"
-    for candidate in ("studio.bulkhead.scrypted", "guydada.scrypted"):
-        if (plugins_dir / candidate / "manifest.json").is_file():
-            return True
-    return False
 
 
 class KeyringStore:

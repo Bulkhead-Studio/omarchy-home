@@ -14,7 +14,7 @@
 
 Declarative, local-first smart-home control for the **Omarchy 4** bar supporting **[Keel](https://github.com/Bulkhead-Studio/keel)** (full Apple Home topology parity on Linux without macOS), **Home Assistant**, and **hybrid multi-backend setups** behind one calm, keyboard-first Quickshell panel.
 
-Built to live cleanly side-by-side with **[Omarchy Scrypted](https://github.com/Bulkhead-Studio/omarchy-scrypted)**: live video and floating `mpv` Picture-in-Picture stay strictly in `studio.bulkhead.scrypted` (triggered over shell IPC from Keel room cameras with zero duplicated video stack), while Home Assistant users can optionally enable panel-open-only camera stills via `/api/camera_proxy`.
+With **[Omarchy Scrypted](https://github.com/Bulkhead-Studio/omarchy-scrypted)** 0.2.0 or later, the **Cameras** tab shows the same visible cameras, pin order, thumbnails and Picture-in-Picture (PiP) status as Scrypted. Manage pins, visibility and thumbnail refresh in Scrypted. Home Assistant users can also choose the separate **Stills** mode.
 
 ## Start here
 
@@ -27,7 +27,7 @@ Built to live cleanly side-by-side with **[Omarchy Scrypted](https://github.com/
 | Browse Rooms | Select a room to adjust brightness and temperature directly. Click a power icon to toggle, the tile body for details, or **All** for the complete list. Right-click a device to star it. Starred lights and thermostats take priority for direct controls. |
 | Edit a connection | Open **Settings** and select the provider. Leave the token blank to keep its saved credential at the same server address. **Add provider** opens a separate form. |
 | Navigate by keyboard | Arrow keys move through tiles. `j` and `k` step between items. `Tab` switches tabs, `Enter` activates, `Space` toggles, `E` expands controls, `F` stars a device, `/` searches, `S` opens Settings, `R` refreshes and `Esc` goes back or closes. |
-| Open a camera | Choose **Scrypted** in Settings, then click a tile in **Cameras** or select it with the arrows and press `Enter`. Home sends the camera name to Scrypted's `openPip` command. Selecting the same camera again keeps its window open. |
+| Open a camera | Choose **Scrypted** in Settings, then click a tile in **Cameras** or select it with the arrows and press `Enter`. Home uses the camera ID, so two cameras can share a name. An open PiP stays open and its tile shows whether it is playing, muted or paused. |
 
 ![Sample Home room controls](preview.png)
 
@@ -50,7 +50,7 @@ Nothing is downloaded, compiled, or installed into `systemd` when the plugin is 
 | `secret-tool` (`libsecret`) | Storing bearer and OAuth refresh tokens in the desktop keyring |
 | `avahi-browse` (`avahi`) | Optional: LAN mDNS discovery for `_keel._tcp` and `_home-assistant._tcp` |
 | `nmcli` (`NetworkManager`) | Optional: fail-closed Wi-Fi SSID verification before trying an HA `local_url` |
-| `studio.bulkhead.scrypted` | Optional: side-by-side Scrypted camera grid & floating `mpv` PiP handoff for Keel room cameras |
+| `studio.bulkhead.scrypted` | Optional. Version 0.2.0 or later provides the Scrypted camera grid and floating `mpv` windows. |
 
 ## Declarative Configuration
 

@@ -338,8 +338,7 @@ function buildPreviewMock() {
           url: "https://192.0.2.10:7421",
           hasCredential: true
         }
-      ],
-      scryptedInstalled: true
+      ]
     },
     snapshot: {
       demoMode: true,
@@ -532,4 +531,37 @@ function tileGlyph(e) {
   }
   if (e.domain === "switch") return e.privileged ? "\u{F0499}" : "\u{F097E}"
   return domainGlyph(e)
+}
+
+// IPC contract v1. Only validated camera ids can address the Scrypted
+// thumbnail cache. A peer cannot supply an arbitrary file or network URL.
+function parseCameraFeed(raw, runtimeDir) {
+  if (typeof raw !== "string" || raw.length > 65536) return null
+  var data
+  try { data = JSON.parse(raw) } catch (e) { return null }
+  if (!data || data.version !== 1 || !Array.isArray(data.cameras)) return null
+  var cameras = []
+  var seen = new Set()
+  for (var c of data.cameras.slice(0, 64)) {
+    if (data.configured !== true || !c || c.hidden || typeof c.id !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/.test(c.id)
+        || c.id.includes("..") || seen.has(c.id)) continue
+    seen.add(c.id)
+    var stamp = Number(c.snapshotTs)
+    var thumb = c.online === true && runtimeDir && Number.isSafeInteger(stamp) && stamp > 0
+      ? fileUrlWithVersion(runtimeDir + "/omarchy-scrypted/snap-" + c.id + ".jpg", stamp) : ""
+    cameras.push({
+      uid: "scrypted:" + c.id, nativeId: c.id, cameraSource: "scrypted",
+      name: sanitizePlainText(c.name, 64) || c.id, room: sanitizePlainText(c.room, 60),
+      resolution: sanitizePlainText(c.resolution, 24), reachable: c.online === true,
+      pinned: c.pinned === true, thumbnail: thumb,
+      playback: ["paused", "muted", "playing"].includes(c.playback) ? c.playback : ""
+    })
+  }
+  return {
+    initialized: data.initialized === true, configured: data.configured === true,
+    busy: !!data.busy, error: !!data.error, allHidden: !!data.allHidden,
+    revision: Number.isInteger(data.revision) ? data.revision : 0,
+    refreshSeconds: Math.min(30, Math.max(0, Number(data.refreshSeconds) || 0)),
+    cameras: cameras
+  }
 }

@@ -29,6 +29,12 @@ Item {
   readonly property bool inSettings: settingsOpen || (ctrl.initialized && !ctrl.configured)
   readonly property var tabs: ctrl.showCamerasTab ? ["favorites", "rooms", "scenes", "cameras"] : ["favorites", "rooms", "scenes"]
   readonly property string tab: inSettings ? "settings" : tabs.indexOf(page) < 0 ? "rooms" : page
+  readonly property bool useScrypted: ctrl.cameraMode === "scrypted-handoff" && !preview && !ctrl.demoMode
+  ScryptedFeed {
+    id: feed
+    active: panel.useScrypted && panel.panelOpen && panel.tab === "cameras" && !panel.ctrl.sessionLocked
+  }
+  readonly property var cameraItems: useScrypted ? feed.cameras : ctrl.cameras
   readonly property var groups: Model.roomsFor(ctrl.entities, ctrl.favorites, ctrl.hiddenEntities, ctrl.groupBy)
   readonly property var currentRoom: room ? groups.find(g => g.title === room) || null : null
   readonly property bool inRoom: tab === "rooms" && !!currentRoom && !searching
@@ -45,7 +51,7 @@ Item {
     if (inSettings || expanded) return []
     if (tab === "cameras") {
       var columns = ctrl.cameraMode === "stills" || width < Style.space(350) ? 1 : 2
-      return [{kind: "camera", title: "sectionCameras", columns: columns, offset: 0, items: ctrl.cameras}]
+      return [{kind: "camera", title: "sectionCameras", columns: columns, offset: 0, items: cameraItems}]
     }
     if (tab === "rooms" && !searching && !currentRoom)
       return [{ kind: "room", columns: 3, offset: 0, items: groups }]
@@ -108,6 +114,10 @@ Item {
     resetPosition()
     forceActiveFocus()
   }
+  function refresh() {
+    if (feed.active) feed.refresh("refresh")
+    else if (!preview) ctrl.sendCommand({op:"refresh"})
+  }
   function toggleSearch() {
     if (searching) { back(); return }
     expandedUid = ""
@@ -128,7 +138,7 @@ Item {
       showAll = false
       resetPosition()
     } else if (kind === "camera") {
-      ctrl.launchScryptedPip(item.name)
+      if (!feed.openPip(item.nativeId)) ctrl.noticeKey = "scryptedError"
     } else if (kind === "scene") {
       if (item.executability === "native_hk_only") return
       if (item.hasPrivilegedTargets) pendingScene = item.uid
@@ -165,7 +175,7 @@ Item {
       moveCursor(Qt.Key_Down)
     } else if (pending || confirmScene) return
     else if (key === Qt.Key_S) openSettings()
-    else if (key === Qt.Key_R && !preview) ctrl.sendCommand({op:"refresh"})
+    else if (key === Qt.Key_R && !preview) refresh()
     else if (key === Qt.Key_Slash && tab !== "cameras") toggleSearch()
     else if (key === Qt.Key_Tab || key === Qt.Key_Backtab) {
       var i = tabs.indexOf(tab) + (key === Qt.Key_Backtab ? -1 : 1)
@@ -227,7 +237,7 @@ Item {
         iconText: "\u{F0450}"
         foreground: panel.dim
         fontSize: Style.font.iconLarge
-        onClicked: panel.ctrl.sendCommand({op:"refresh"})
+        onClicked: panel.refresh()
       }
       PanelActionButton {
         visible: !panel.inSettings
@@ -399,6 +409,13 @@ Item {
               foreground: panel.accent
               onClicked: panel.switchPage("scenes")
             }
+          }
+          HomeLabel {
+            width: parent.width
+            visible: section.part.kind === "camera" && text !== ""
+            text: feed.message ? panel.strings.t(feed.message) : ""
+            color: panel.dim
+            wrapMode: Text.WordWrap
           }
           Grid {
             width: parent.width

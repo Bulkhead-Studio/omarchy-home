@@ -197,7 +197,9 @@ class BridgeEngine:
                 reg.update_provider_snapshot("demo", snap)
                 compiled = reg.compile(camera_mode=cam_mode)
             else:
-                compiled = self._composite.compile(camera_mode=cam_mode)
+                # Scrypted is authoritative for its own inventory. Only HA
+                # stills come from the provider bridge outside demo mode.
+                compiled = self._composite.compile(camera_mode="stills" if cam_mode == "stills" else "off")
             self._entity_index = {e["uid"]: e for e in compiled["entities"]}
             self._scene_index = {s["uid"]: s for s in compiled["scenes"]}
             self._camera_index = {c["uid"]: c for c in compiled["cameras"]}

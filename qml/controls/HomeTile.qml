@@ -28,7 +28,7 @@ Rectangle {
   readonly property bool entity: !room && !scene && !camera
   readonly property bool lamp: entry.domain === "light"
   readonly property var values: entry.state || ({})
-  readonly property bool active: room ? entry.active > 0 : entity && Model.isEntityActive(entry)
+  readonly property bool active: room ? entry.active > 0 : camera ? !!entry.playback : entity && Model.isEntityActive(entry)
   readonly property bool writable: entity && Boolean(entry.controllable && entry.reachable && !entry.nativeHkOnly && !entry.readOnly)
   readonly property bool canOpen: entity && writable && Model.hasExpandableControls(entry)
   readonly property bool star: entity && ctrl.isFavorite(entry.uid)
@@ -39,14 +39,17 @@ Rectangle {
   readonly property color tint: active && lamp ? Commons.Color.warning : accent
   readonly property color highlight: Qt.tint(tint, Qt.alpha(ink, 0.25))
   readonly property bool runnable: room || (scene ? entry.executability !== "native_hk_only"
-    : camera ? ctrl.cameraMode === "scrypted-handoff" && entry.cameraSource === "keel" : writable)
+    : camera ? entry.cameraSource === "scrypted" && entry.reachable && !active : writable)
   readonly property string label: {
     var name = Model.sanitizePlainText(room ? entry.title : entry.name, 80)
     var prefix = String(entry.room || "") + " "
     return entity && !showRoom && name.startsWith(prefix) ? name.slice(prefix.length) : name
   }
   readonly property string summary: {
-    if (camera) return Model.sanitizePlainText(entry.room, 60) + (runnable ? " " + strings.t("btnScryptedPip") : "")
+    if (camera) {
+      if (entry.playback) return strings.t("pip_" + entry.playback)
+      return !entry.reachable ? strings.t("stateUnavailable") : runnable ? strings.t("btnScryptedPip") : ""
+    }
     if (room && entry.entities) {
       if (entry.actions && entry.actions === entry.available)
         return strings.tn("actionCount", entry.actions).arg(Commons.I18n.formatNumber(entry.actions, 0))
@@ -65,7 +68,8 @@ Rectangle {
     return Model.stateSummary(entry, strings, Commons.I18n.formatNumber) || strings.t("noValue")
   }
 
-  implicitHeight: camera && body.item ? body.item.implicitHeight + Style.space(20)
+  readonly property int inset: Style.space(room ? 5 : camera ? 7 : 10)
+  implicitHeight: camera && body.item ? body.item.implicitHeight + 2 * inset
     : Style.space(room ? 82 : direct ? 148 : small ? 92 : showRoom ? 72 : 56)
   radius: Style.cornerRadius || Style.space(3)
   color: Qt.alpha(active ? tint : ink, (active ? 0.145 : 0.045) + (hot ? 0.055 : 0))
@@ -108,7 +112,7 @@ Rectangle {
   Loader {
     id: body
     anchors.fill: parent
-    anchors.margins: Style.space(tile.room ? 5 : 10)
+    anchors.margins: tile.inset
     sourceComponent: tile.camera ? cameraBody : tile.room ? roomBody : tile.direct ? directBody : tile.small ? deviceBody : rowBody
   }
   Component {

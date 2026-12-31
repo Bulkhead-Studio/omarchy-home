@@ -1,8 +1,8 @@
 // Offscreen Qt Quick Test for Model.js and HomeState.qml (runs headless without omarchy-shell).
 import QtQuick
 import QtTest
-import ".."
-import "../Model.js" as Model
+import "../qml"
+import "../qml/Model.js" as Model
 
 TestCase {
   name: "OmarchyHome"
@@ -12,18 +12,15 @@ TestCase {
   property var commands
   property var startGens
   property int stopCount
-  property var scryptedCalls
 
   function init() {
     commands = []
     startGens = []
     stopCount = 0
-    scryptedCalls = []
     ctrl = createTemporaryObject(stateComp, this)
     ctrl.bridgeCommand.connect(function(cmd) { commands = commands.concat([cmd]) })
     ctrl.bridgeStartRequested.connect(function(gen) { startGens = startGens.concat([gen]) })
     ctrl.bridgeStopRequested.connect(function() { stopCount++ })
-    ctrl.scryptedPipRequested.connect(function(name) { scryptedCalls = scryptedCalls.concat([name]) })
   }
 
   function test_sanitize_neutralizes_markup_tracker_and_bidi() {
@@ -117,7 +114,7 @@ TestCase {
     compare(commands[0].patch.locked, false)
   }
 
-  function test_scrypted_handoff_sanitizes_camera_name_and_preview_mock_is_pure() {
+  function test_scrypted_tab_does_not_require_keel_cameras_and_preview_mock_is_pure() {
     ctrl.loadPreviewMock()
     compare(ctrl.entities.length, 4)
     compare(ctrl.scenes.length, 2)
@@ -125,8 +122,32 @@ TestCase {
     compare(startGens.length, 0)
     compare(commands.length, 0)
 
-    verify(ctrl.launchScryptedPip('Front <img src=x> Door'))
-    compare(scryptedCalls, ["Front Door"])
+    ctrl.cameras = []
+    ctrl.demoMode = false
+    verify(ctrl.showCamerasTab)
+    ctrl.cameraMode = "off"
+    verify(!ctrl.showCamerasTab)
+  }
+
+  function test_scrypted_feed_constrains_ids_images_and_labels() {
+    const data = {version:1, configured:true, refreshSeconds:9999, cameras:[
+      {id:"a:1", name:"Door <img src=x>", room:"<b>Hall</b>", online:true, snapshotTs:42, path:"/tmp/other"},
+      {id:"a:1", name:"Duplicate"}, {id:"../foo"}, {id:"x/y"}, {id:"%2f"}, {id:"x".repeat(65)},
+      {id:"b", name:"Door", online:false, snapshotTs:50, playback:"other"}
+    ]}
+    const feed = Model.parseCameraFeed(JSON.stringify(data), "/run/test")
+    compare(feed.refreshSeconds, 30)
+    compare(feed.cameras.map(c => c.name), ["Door", "Door"])
+    compare(feed.cameras[0].room, "Hall")
+    compare(feed.cameras[0].thumbnail, "file:///run/test/omarchy-scrypted/snap-a%3A1.jpg?v=42")
+    compare(feed.cameras[1].thumbnail, "")
+    compare(feed.cameras[1].playback, "")
+    compare(Model.parseCameraFeed(JSON.stringify(data), "").cameras[0].thumbnail, "")
+    data.configured = false
+    compare(Model.parseCameraFeed(JSON.stringify(data), "/run/test").cameras.length, 0)
+    data.version = 2
+    compare(Model.parseCameraFeed(JSON.stringify(data), ""), null)
+    compare(Model.parseCameraFeed("bad", ""), null)
   }
 
   function test_grouping_and_filtering() {

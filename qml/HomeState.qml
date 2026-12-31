@@ -22,7 +22,6 @@ QtObject {
   property bool demoMode: false
   property string cameraMode: "off"
   property int cameraRefreshSeconds: 5
-  property bool scryptedInstalled: false
 
   property var providers: []
   property var providerStatus: ({})
@@ -54,12 +53,11 @@ QtObject {
   readonly property int activeCount: Model.countActiveEntities(entities)
   readonly property bool needsPersistentBridge: connectionMode === "persistent"
     || (Array.isArray(barPinnedEntities) && barPinnedEntities.length > 0)
-  readonly property bool showCamerasTab: cameraMode !== "off" && Array.isArray(cameras) && cameras.length > 0
+  readonly property bool showCamerasTab: cameraMode === "scrypted-handoff" || (cameraMode === "stills" && cameras.length > 0)
 
   signal bridgeStartRequested(int generation)
   signal bridgeStopRequested()
   signal bridgeCommand(var cmd)
-  signal scryptedPipRequested(string cameraName)
 
   function _nextTag(prefix) {
     _tagSeq++
@@ -120,7 +118,6 @@ QtObject {
     favorites = Array.isArray(cfg.favorites) ? cfg.favorites : []
     hiddenEntities = Array.isArray(cfg.hiddenEntities) ? cfg.hiddenEntities : []
     barPinnedEntities = Array.isArray(cfg.barPinnedEntities) ? cfg.barPinnedEntities : []
-    scryptedInstalled = Boolean(cfg.scryptedInstalled)
     var cam = cfg.cameras || {}
     cameraMode = (cam.mode === "scrypted-handoff" || cam.mode === "stills") ? cam.mode : "off"
     cameraRefreshSeconds = Math.max(2, Math.min(60, Number(cam.refreshSeconds || 5)))
@@ -357,15 +354,6 @@ QtObject {
 
   function signOutAll() {
     updateSettings({ op: "signout_all" })
-  }
-
-  function launchScryptedPip(cameraName) {
-    var clean = Model.sanitizePlainText(cameraName, 64)
-    if (!clean) return false
-    scryptedPipRequested(clean)
-    noticeKey = "noticeScryptedLaunched"
-    noticeArg = clean
-    return true
   }
 
   function loadPreviewMock() {

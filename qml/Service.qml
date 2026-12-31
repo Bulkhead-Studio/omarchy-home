@@ -1,6 +1,6 @@
 // Session-wide singleton service for studio.bulkhead.home.
 // Owns the single bridge.py process (on-demand zero-idle by default, persistent when pinned),
-// canonical HomeState, optional HA panel-open still refresh, and side-by-side Scrypted IPC handoff.
+// canonical HomeState and optional HA panel-open still refresh.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -10,7 +10,7 @@ QtObject {
   id: root
 
   readonly property string bridgeHelper: decodeURIComponent(
-    Qt.resolvedUrl("bridge.py").toString().replace(/^file:\/\//, "")
+    Qt.resolvedUrl("../bridge.py").toString().replace(/^file:\/\//, "")
   )
 
   property HomeState ctrl: HomeState {
@@ -23,9 +23,6 @@ QtObject {
     }
     onBridgeCommand: function(cmd) {
       root._sendToBridge(cmd)
-    }
-    onScryptedPipRequested: function(cameraName) {
-      Quickshell.execDetached(["omarchy-shell", "studio.bulkhead.scrypted", "openPip", cameraName])
     }
   }
 

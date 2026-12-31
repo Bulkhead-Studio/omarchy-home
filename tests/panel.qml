@@ -3,7 +3,7 @@ import QtQuick
 import QtTest as Test
 import Quickshell
 import qs.Commons as Commons
-import "plugin" as Plugin
+import "plugin/qml" as Plugin
 
 ShellRoot {
   id: test
@@ -15,7 +15,23 @@ ShellRoot {
   Plugin.HomeState {
     id: mock
     onBridgeCommand: cmd => test.last = cmd
-    onScryptedPipRequested: name => test.handoffs.push(name)
+  }
+  property var inventory: []
+  property var requests: []
+  property bool connected: true
+  property bool installed: true
+  property int revision: 0
+  Commons.ShellIpc {
+    target: test.installed ? "studio.bulkhead.scrypted.cameras" : ""
+    function inventory(): string {
+      return JSON.stringify({version:1, initialized:true, configured:test.connected, revision:test.revision,
+        refreshSeconds:0, allHidden:test.revision > 0 && !test.inventory.length, cameras:test.inventory})
+    }
+    function openPip(id: string): bool { test.handoffs.push(id); return true }
+    function refresh(request: string): void {
+      test.requests.push(request)
+      if (request === "open") test.revision++
+    }
   }
   FloatingWindow {
     implicitWidth: 440
@@ -47,7 +63,8 @@ ShellRoot {
   }
   function check(ok, message) { if (!ok) throw Error(message) }
   function checkCameraGrid(columns) {
-    const tiles = mock.cameras.map(cam => find(body, i => i.kind === "camera" && i.entry.uid === cam.uid))
+    check(body.cameraItems.length === inventory.length && inventory.length > 0, "missing Scrypted cameras")
+    const tiles = inventory.map(cam => find(body, i => i.kind === "camera" && i.entry.nativeId === cam.id))
     check(tiles.every(Boolean), "every camera must have a tile")
     const first = tiles[0]
     const origin = first.mapToItem(body, 0, 0)
@@ -58,7 +75,7 @@ ShellRoot {
       const tile = tiles[i]
       const point = tile.mapToItem(body, 0, 0)
       const pip = find(tile, item => item.text === "Open PiP")
-      const name = find(tile, item => item.text === mock.cameras[i].name)
+      const name = find(tile, item => item.text === inventory[i].name)
       check(name && pip && !pip.truncated, "missing camera name or clipped action")
       check(tile.width === first.width && tile.height === first.height, "uneven camera tiles")
       check(point.x >= 0 && point.x + tile.width <= body.width, "camera outside panel")
@@ -66,7 +83,7 @@ ShellRoot {
       check(i < columns ? point.y === origin.y : point.y >= origin.y + first.height, "wrong row")
       const pos = pip.mapToItem(tile, 0, 0)
       check(pos.x === offset.x && pos.y === offset.y, "misaligned PiP action")
-      check(pos.x + pip.width <= tile.width && pos.y + pip.height <= name.mapToItem(tile, 0, 0).y, "overlapping PiP")
+      check(pos.x + pip.width <= tile.width && pos.y >= name.mapToItem(tile, 0, 0).y + name.height, "overlapping PiP")
     }
     return tiles
   }
@@ -124,36 +141,58 @@ ShellRoot {
           check(mock.pendingConfirmUid && last.op === "upsert_provider", "no premature write")
           click(byText("Confirm"))
           check(!mock.pendingConfirmUid && last.patch.locked === false, "confirmed unlock")
-          mock.cameras = ["Wireless Video Doorbell Pro", "Yard", "Loft", "Entry", "Side Gate"].map((name, i) => ({
-            name, uid: "demo:camera" + i, room: ["Entryway", "Back lawn", "", "A very long room name that must elide", "Side"][i],
-            cameraSource: "keel", reachable: true
+          check(!requests.length, "no camera requests in rooms")
+          mock.cameras = []
+          mock.demoMode = false
+          test.inventory = ["Wireless Video Doorbell Pro", "Yard", "Yard", "Entry", "Side Gate"].map((name, i) => ({
+            name, id: "cam" + i, room: ["Entryway", "Back lawn", "", "A very long room name that must elide", "Side"][i],
+            online: true
           }))
           click(byText("Cameras"))
           break
         case 9: {
+          check(requests.includes("open") && requests.includes("thumbnails"), "discovery and first still")
           const tiles = checkCameraGrid(2)
           click(tiles[2])
-          check(handoffs.length === 1 && handoffs[0] === "Loft", "tile must hand off the selected camera once")
+          check(handoffs.length === 1 && handoffs[0] === "cam2", "tile must hand off the selected camera once")
           loader.width = 318
           break
         }
         case 10: {
           const tiles = checkCameraGrid(1)
           click(find(tiles[0], i => i.text === "Open PiP"))
-          check(handoffs.length === 2 && handoffs[1] === mock.cameras[0].name, "PiP must pass the original name")
+          check(handoffs.length === 2 && handoffs[1] === "cam0", "use the stable camera id")
+          test.inventory = [Object.assign({}, test.inventory[1], {playback:"muted", pinned:true})]
+          break
+        }
+        case 11:
+          check(body.itemCount === 1 && body.cameraItems[0].pinned, "visible inventory is authoritative")
+          click(byText("PiP muted"))
+          check(handoffs.length === 2, "existing PiP must stay open")
+          test.inventory = []
+          break
+        case 12:
+          byText("All cameras are hidden in Scrypted Settings.")
+          test.connected = false
+          break
+        case 13:
+          byText("Connect to your server in Scrypted Settings.")
+          test.installed = false
+          break
+        case 14:
+          byText("Enable or update the Scrypted plugin to show cameras here.")
           mock.cameraMode = "stills"
           mock.cameras = [{name:"Yard", uid:"ha:yard", cameraSource:"home_assistant", reachable:true}]
           mock.cameraStills = {"ha:yard": {ok:true, path:Qt.resolvedUrl("plugin/assets/icon.svg").toString().slice(7), ts:1}}
           break
-        }
-        case 11:
+        case 15:
           check(!find(body, i => i.text === "Open PiP"), "HA stills have no PiP action")
           check(find(body, i => i.source?.toString().includes("icon.svg")), "missing still")
           click(byText("Yard"))
           check(handoffs.length === 2, "stills must not hand off")
           body.panelOpen = false
           break
-        case 12:
+        case 16:
           check(!find(body, i => i.source?.toString().includes("icon.svg")), "still retained on close")
           console.log("PANEL_OK")
           Qt.quit()

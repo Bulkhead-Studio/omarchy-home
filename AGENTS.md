@@ -1,6 +1,6 @@
 # Omarchy Home
 
-Start with [README](README.md) and [decisions](DECISIONS.md). Session singleton lives in [Service.qml](Service.qml), bar panel in [BarWidget.qml](BarWidget.qml), state controller in [HomeState.qml](HomeState.qml), pure JS logic in [Model.js](Model.js), and the stdlib Python backend in [bridge.py](bridge.py), [home_protocol.py](home_protocol.py), [home_keel.py](home_keel.py), and [home_ha.py](home_ha.py).
+Start with [README](README.md) and [decisions](DECISIONS.md). Session singleton lives in [Service.qml](qml/Service.qml), bar panel in [BarWidget.qml](qml/BarWidget.qml), optional camera integration in [ScryptedFeed.qml](qml/ScryptedFeed.qml), state controller in [HomeState.qml](qml/HomeState.qml), pure JS logic in [Model.js](qml/Model.js), and the stdlib Python backend in [bridge.py](bridge.py), [home_protocol.py](home_protocol.py), [home_keel.py](home_keel.py), and [home_ha.py](home_ha.py).
 
 ```sh
 scripts/check-invariants.py --self-test

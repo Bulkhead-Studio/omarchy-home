@@ -26,7 +26,7 @@ Panel {
   implicitWidth: barIcon.implicitWidth
   implicitHeight: barIcon.implicitHeight
 
-  Commons.Translations { id: catalog; directory: Qt.resolvedUrl("i18n") }
+  Commons.Translations { id: catalog; directory: Qt.resolvedUrl("../i18n") }
 
   HomeState { id: previewState }
 
@@ -91,6 +91,7 @@ Panel {
       return JSON.stringify({
         phase: root.ctrl.phase,
         demoMode: root.ctrl.demoMode,
+        cameraMode: root.ctrl.cameraMode,
         providers: root.ctrl.providers.length,
         entities: root.ctrl.entities.length,
         activeCount: root.ctrl.activeCount

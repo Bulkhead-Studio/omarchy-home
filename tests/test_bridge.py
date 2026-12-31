@@ -421,8 +421,8 @@ class TestHybridCompositeAndBridgeEngine(unittest.TestCase):
                     self.assertEqual(promoted["room"], "Patio")
                     self.assertEqual(promoted["name"], "Patio Strip (Apple Home)")
 
-                    # Camera mode is scrypted-handoff -> only Keel camera appears (not HA camera).
-                    self.assertEqual([c["name"] for c in last_snap["cameras"]], ["Front Porch"])
+                    # Scrypted owns this list even when both providers have cameras.
+                    self.assertEqual(last_snap["cameras"], [])
 
                     # Writes route deterministically to owning provider (Keel vs HA).
                     engine.handle_command({"op": "set_entity", "uid": "keel:desk_lamp", "patch": {"on": True}, "tag": "t1"})
