@@ -209,8 +209,14 @@ def _normalize_keel_capabilities(raw_caps: dict[str, Any] | None) -> dict[str, A
     return out
 
 
-def _normalize_keel_state(raw_kind: str, raw_state: dict[str, Any] | None) -> dict[str, Any]:
+def _normalize_keel_state(
+    raw_kind: str,
+    raw_state: dict[str, Any] | None,
+    *,
+    capabilities: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     st = raw_state if isinstance(raw_state, dict) else {}
+    caps = capabilities if isinstance(capabilities, dict) else {}
     out: dict[str, Any] = {}
     if raw_kind in ("light", "switch", "outlet"):
         out["on"] = bool(st.get("on", False))
@@ -231,71 +237,96 @@ def _normalize_keel_state(raw_kind: str, raw_state: dict[str, Any] | None) -> di
         active = bool(st.get("active", mode != "off")) if raw_kind == "heater_cooler" else (mode != "off")
         out["on"] = active
         out["mode"] = mode
-        if "current_temp_c" in st and st["current_temp_c"] is not None:
-            out["currentTempC"] = round(float(st["current_temp_c"]), 1)
-        if "target_temp_c" in st and st["target_temp_c"] is not None:
-            out["targetTempC"] = round(float(st["target_temp_c"]), 1)
+        cur_t = st.get("current_c", st.get("temp_c", st.get("current_temp_c")))
+        if cur_t is not None:
+            out["currentTempC"] = round(float(cur_t), 1)
+        tgt_t = st.get("target_c", st.get("target_temp_c"))
+        if tgt_t is not None:
+            out["targetTempC"] = round(float(tgt_t), 1)
         if "swing" in st:
             out["swing"] = bool(st["swing"])
-        if "fan_speed" in st and st["fan_speed"] is not None:
-            out["fanSpeed"] = int(round(float(st["fan_speed"])))
+        rot = st.get("rotation_speed", st.get("fan_speed"))
+        if rot is not None:
+            out["fanSpeed"] = int(round(float(rot)))
         if "fan_mode" in st and st["fan_mode"] is not None:
             out["fanMode"] = sanitize_text(st["fan_mode"], 32)
     elif raw_kind in ("fan", "air_purifier"):
         out["on"] = bool(st.get("active", st.get("on", False)))
-        if "speed" in st and st["speed"] is not None:
-            out["speed"] = int(round(float(st["speed"])))
+        spd = st.get("rotation_speed", st.get("speed"))
+        if spd is not None:
+            out["speed"] = int(round(float(spd)))
         if "swing" in st:
             out["swing"] = bool(st["swing"])
-        if "mode" in st and st["mode"] is not None:
-            out["presetMode"] = sanitize_text(st["mode"], 32)
+        pm = st.get("mode", st.get("target_state"))
+        if pm is not None:
+            out["presetMode"] = sanitize_text(pm, 32)
     elif raw_kind == "humidifier_dehumidifier":
         out["on"] = bool(st.get("active", st.get("on", False)))
-        if "target_humidity" in st and st["target_humidity"] is not None:
-            out["targetHumidity"] = int(round(float(st["target_humidity"])))
-        if "current_humidity" in st and st["current_humidity"] is not None:
-            out["currentHumidity"] = int(round(float(st["current_humidity"])))
+        th = st.get("humidifier_threshold", st.get("dehumidifier_threshold", st.get("target_humidity")))
+        if th is not None:
+            out["targetHumidity"] = int(round(float(th)))
+        cur_h = st.get("current_humidity", st.get("humidity_pct", st.get("humidity")))
+        if cur_h is not None:
+            out["currentHumidity"] = int(round(float(cur_h)))
+        if st.get("target_state") is not None:
+            out["mode"] = sanitize_text(st["target_state"], 32)
     elif raw_kind == "window_covering":
-        pos = st.get("current_position", st.get("position", st.get("target_position", 0)))
+        pos = st.get("current_position", st.get("target_position", st.get("position", 0)))
         pos_int = max(0, min(100, int(round(float(pos))))) if pos is not None else 0
         out["position"] = pos_int
         out["open"] = pos_int > 0
     elif raw_kind == "garage_door":
-        cur = str(st.get("current_door_state", st.get("door_state", "closed"))).lower()
+        cur = str(st.get("current_state", st.get("target_state", st.get("current_door_state", "closed")))).lower()
         out["doorState"] = cur
         out["open"] = cur in ("open", "opening")
     elif raw_kind == "lock":
-        out["locked"] = bool(st.get("locked", str(st.get("state", "")).lower() == "locked"))
+        if st.get("jammed") is True:
+            out["jammed"] = True
+        if "locked" in st and st["locked"] is not None:
+            out["locked"] = bool(st["locked"])
+        else:
+            out["locked"] = str(st.get("current_state", st.get("state", ""))).lower() == "locked"
     elif raw_kind == "security_system":
         out["mode"] = sanitize_text(st.get("current_state", st.get("target_state", "disarmed")), 32)
     elif raw_kind in ("valve", "irrigation_system"):
-        out["on"] = bool(st.get("active", st.get("in_use", st.get("on", False))))
+        out["on"] = bool(st.get("in_use", st.get("active", st.get("on", False))))
         if "remaining_duration" in st and st["remaining_duration"] is not None:
             out["remainingDuration"] = max(0, int(round(float(st["remaining_duration"]))))
     elif raw_kind == "television":
         out["on"] = bool(st.get("active", st.get("on", False)))
         out["playing"] = out["on"]
-        if "input" in st and st["input"] is not None:
+        inputs = caps.get("inputs") if isinstance(caps.get("inputs"), list) else []
+        idx_val = st.get("active_identifier")
+        if isinstance(idx_val, (int, float)) and 1 <= int(idx_val) <= len(inputs):
+            out["input"] = sanitize_text(inputs[int(idx_val) - 1], 48)
+        elif "input" in st and st["input"] is not None:
             out["input"] = sanitize_text(st["input"], 48)
         if "volume" in st and st["volume"] is not None:
             out["volume"] = max(0, min(100, int(round(float(st["volume"])))))
-        if "muted" in st:
-            out["muted"] = bool(st["muted"])
+        if "mute" in st or "muted" in st:
+            out["muted"] = bool(st.get("mute", st.get("muted", False)))
     elif raw_kind == "mode_selector":
-        out["mode"] = sanitize_text(st.get("mode", ""), 48)
+        active_key = next((k for k, v in st.items() if v is True), "")
+        out["mode"] = sanitize_text(active_key or st.get("mode", ""), 48)
     else:
-        # Sensor / binary sensor
         for field_name, unit in (
+            ("temp_c", "°C"),
             ("temperature_c", "°C"),
+            ("humidity_pct", "%"),
             ("humidity", "%"),
+            ("ppm", "ppm"),
             ("co2_ppm", "ppm"),
+            ("pm2_5", "µg/m³"),
             ("pm25", "µg/m³"),
             ("lux", "lx"),
+            ("battery_pct", "%"),
             ("battery", "%"),
+            ("power_w", "W"),
             ("value", ""),
         ):
             if field_name in st and st[field_name] is not None:
-                out["value"] = round(float(st[field_name]), 1) if isinstance(st[field_name], (int, float)) else st[field_name]
+                val = st[field_name]
+                out["value"] = round(float(val), 1) if isinstance(val, (int, float)) and not isinstance(val, bool) else val
                 if unit:
                     out["unit"] = unit
                 break
@@ -323,6 +354,7 @@ def project_keel_entity(provider_id: str, raw: dict[str, Any]) -> dict[str, Any]
             "binary_sensor",
         )
     read_only = bool(raw.get("read_only", not controllable))
+    caps = _normalize_keel_capabilities(raw.get("capabilities"))
     return {
         "uid": f"{provider_id}:{native_id}",
         "providerId": provider_id,
@@ -341,13 +373,38 @@ def project_keel_entity(provider_id: str, raw: dict[str, Any]) -> dict[str, Any]
         "privileged": bool(raw.get("privileged", domain in ("lock", "garage_door", "security_system"))),
         "confirmation": sanitize_text(raw.get("confirmation") or "confirmed", 24),
         "pendingFields": [sanitize_text(f, 32) for f in (raw.get("pending_fields") or []) if f],
-        "capabilities": _normalize_keel_capabilities(raw.get("capabilities")),
-        "state": _normalize_keel_state(raw_kind, raw.get("state")),
+        "capabilities": caps,
+        "state": _normalize_keel_state(raw_kind, raw.get("state"), capabilities=caps),
     }
 
 
-def build_keel_write_patch(raw_kind: str, patch: dict[str, Any]) -> dict[str, Any]:
-    """Translate canonical UI patch into Keel `/v1/entities/{id}/set` patch keyed on raw_kind."""
+def apply_keel_sse_entity_event(existing: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """Merge a real Keel `event: entity_changed` SSE payload into a cached canonical entity."""
+    updated = dict(existing)
+    if "reachable" in payload:
+        updated["reachable"] = bool(payload["reachable"])
+    if payload.get("confirmation"):
+        updated["confirmation"] = sanitize_text(payload["confirmation"], 24)
+    if isinstance(payload.get("pending_fields"), list):
+        updated["pendingFields"] = [sanitize_text(f, 32) for f in payload["pending_fields"] if f]
+    raw_state = payload.get("state")
+    if isinstance(raw_state, dict):
+        updated["state"] = _normalize_keel_state(
+            str(updated.get("rawKind") or "sensor"),
+            raw_state,
+            capabilities=updated.get("capabilities"),
+        )
+    return updated
+
+
+def build_keel_write_patch(
+    raw_kind: str,
+    patch: dict[str, Any],
+    *,
+    capabilities: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Translate canonical UI patch into Keel `/v1/entities/{id}/set` patch verified against display_api.rs."""
+    caps = capabilities if isinstance(capabilities, dict) else {}
     out: dict[str, Any] = {}
     if raw_kind in ("light", "switch", "outlet"):
         if "on" in patch:
@@ -358,9 +415,9 @@ def build_keel_write_patch(raw_kind: str, patch: dict[str, Any]) -> dict[str, An
             if "colorTempMired" in patch:
                 out["color_temp_mired"] = int(round(float(patch["colorTempMired"])))
             if "hue" in patch:
-                out["hue"] = max(0, min(360, int(round(float(patch["hue"])))))
+                out["hue"] = max(0.0, min(360.0, float(patch["hue"])))
             if "saturation" in patch:
-                out["saturation"] = max(0, min(100, int(round(float(patch["saturation"])))))
+                out["saturation"] = max(0.0, min(100.0, float(patch["saturation"])))
     elif raw_kind == "heater_cooler":
         if "on" in patch:
             out["active"] = bool(patch["on"])
@@ -372,11 +429,11 @@ def build_keel_write_patch(raw_kind: str, patch: dict[str, Any]) -> dict[str, An
                 out["active"] = True
                 out["mode"] = mode
         if "targetTempC" in patch:
-            out["target_temp_c"] = round(float(patch["targetTempC"]), 1)
+            out["target_c"] = round(float(patch["targetTempC"]), 1)
         if "swing" in patch:
             out["swing"] = bool(patch["swing"])
         if "fanSpeed" in patch:
-            out["fan_speed"] = max(0, min(100, int(round(float(patch["fanSpeed"])))))
+            out["rotation_speed"] = max(0, min(100, int(round(float(patch["fanSpeed"])))))
         if "fanMode" in patch:
             out["fan_mode"] = str(patch["fanMode"])
     elif raw_kind == "thermostat":
@@ -384,22 +441,32 @@ def build_keel_write_patch(raw_kind: str, patch: dict[str, Any]) -> dict[str, An
             out["mode"] = "off"
         elif "mode" in patch:
             out["mode"] = str(patch["mode"]).lower()
+        elif "on" in patch and patch["on"]:
+            modes = [m for m in (caps.get("hvacModes") or []) if str(m).lower() != "off"]
+            out["mode"] = str(modes[0]).lower() if modes else "auto"
         if "targetTempC" in patch:
-            out["target_temp_c"] = round(float(patch["targetTempC"]), 1)
+            out["target_c"] = round(float(patch["targetTempC"]), 1)
     elif raw_kind in ("fan", "air_purifier"):
         if "on" in patch:
             out["active"] = bool(patch["on"])
         if "speed" in patch:
-            out["speed"] = max(0, min(100, int(round(float(patch["speed"])))))
+            out["rotation_speed"] = max(0, min(100, int(round(float(patch["speed"])))))
         if "swing" in patch:
             out["swing"] = bool(patch["swing"])
         if "presetMode" in patch:
-            out["mode"] = str(patch["presetMode"])
+            pm = str(patch["presetMode"])
+            low = pm.lower()
+            if raw_kind == "fan" or low in ("manual", "auto"):
+                out["target_state"] = low
+            else:
+                out["mode"] = pm
     elif raw_kind == "humidifier_dehumidifier":
         if "on" in patch:
             out["active"] = bool(patch["on"])
         if "targetHumidity" in patch:
-            out["target_humidity"] = max(0, min(100, int(round(float(patch["targetHumidity"])))))
+            out["humidifier_threshold"] = max(0, min(100, int(round(float(patch["targetHumidity"])))))
+        if "mode" in patch:
+            out["target_state"] = str(patch["mode"]).lower()
     elif raw_kind == "window_covering":
         if "position" in patch:
             out["target_position"] = max(0, min(100, int(round(float(patch["position"])))))
@@ -409,30 +476,37 @@ def build_keel_write_patch(raw_kind: str, patch: dict[str, Any]) -> dict[str, An
             out["target_position"] = 0
     elif raw_kind == "garage_door":
         if patch.get("action") == "open" or patch.get("open") is True:
-            out["target_door_state"] = "open"
+            out["target_state"] = "open"
         elif patch.get("action") == "close" or patch.get("open") is False:
-            out["target_door_state"] = "closed"
+            out["target_state"] = "closed"
     elif raw_kind == "lock":
         if "locked" in patch:
             out["locked"] = bool(patch["locked"])
     elif raw_kind == "security_system":
         if "mode" in patch:
-            out["target_state"] = str(patch["mode"])
+            out["target_state"] = str(patch["mode"]).lower()
     elif raw_kind in ("valve", "irrigation_system"):
         if "on" in patch:
             out["active"] = bool(patch["on"])
-        if "duration" in patch:
-            out["set_duration"] = max(60, int(patch["duration"]))
+        if "duration" in patch and raw_kind == "valve":
+            out["set_duration"] = max(0, min(14400, int(patch["duration"])))
     elif raw_kind == "television":
         if "on" in patch:
             out["active"] = bool(patch["on"])
         if "input" in patch:
-            out["input"] = str(patch["input"])
+            inputs = caps.get("inputs") if isinstance(caps.get("inputs"), list) else []
+            target_in = str(patch["input"])
+            for idx, name in enumerate(inputs, 1):
+                if str(name) == target_in:
+                    out["active_identifier"] = idx
+                    break
         if "volume" in patch:
             out["volume"] = max(0, min(100, int(round(float(patch["volume"])))))
+        if "muted" in patch:
+            out["mute"] = bool(patch["muted"])
     elif raw_kind == "mode_selector":
-        if "mode" in patch:
-            out["mode"] = str(patch["mode"])
+        if "mode" in patch and str(patch["mode"]).strip():
+            out[str(patch["mode"]).strip()] = True
     if not out:
         raise HomeBridgeError("invalidPatch", f"unsupported patch for Keel kind {raw_kind}")
     return out
@@ -607,14 +681,23 @@ class KeelClient:
             "presence": presence,
         }
 
-    def set_entity(self, native_id: str, raw_kind: str, patch: dict[str, Any]) -> dict[str, Any]:
-        keel_patch = build_keel_write_patch(raw_kind, patch)
+    def set_entity(
+        self,
+        native_id: str,
+        raw_kind: str,
+        patch: dict[str, Any],
+        *,
+        capabilities: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        keel_patch = build_keel_write_patch(raw_kind, patch, capabilities=capabilities)
         path = f"/v1/entities/{quote(native_id, safe='')}/set"
         _status, data = self._request_json("POST", path, body={"patch": keel_patch, "wait_ms": 600})
         if isinstance(data.get("entity"), dict):
             ent = project_keel_entity(self.provider.id, data["entity"])
             if data.get("confirmation"):
                 ent["confirmation"] = sanitize_text(data["confirmation"], 24)
+            if isinstance(data.get("pending_fields"), list):
+                ent["pendingFields"] = [sanitize_text(f, 32) for f in data["pending_fields"] if f]
             return ent
         return {}
 

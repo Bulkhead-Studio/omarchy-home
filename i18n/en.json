@@ -121,6 +121,12 @@
   "errorConnection": "Unable to reach backend",
   "errorPrivilegedDenied": "Denied by backend privileged policy",
   "errorNativeHkOnly": "Controlled by Apple Home only",
+  "errorPlaintextForbidden": "Plaintext http:// is blocked — use HTTPS or opt in explicitly",
+  "errorAuthCancelled": "Browser sign-in was cancelled or timed out",
+  "errorNoKeyring": "secret-tool (libsecret) is required to store credentials",
+  "errorTimeout": "Backend command timed out",
+  "errorInvalidUrl": "Invalid server URL",
+  "errorInvalidTlsPin": "TLS SHA-256 pin must be 64 hex characters",
   "errorSessionLocked": "Blocked while desktop session is locked",
   "errorUnknown": "Backend error"
 }

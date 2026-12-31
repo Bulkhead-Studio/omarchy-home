@@ -20,10 +20,11 @@ if str(ROOT) not in sys.path:
 from bridge import BridgeEngine  # noqa: E402
 from home_ha import (  # noqa: E402
     HomeAssistantClient,
+    oauth_login_loopback,
     refresh_oauth_access_token,
     should_use_local_url,
 )
-from home_keel import KeelClient  # noqa: E402
+from home_keel import KeelClient, apply_keel_sse_entity_event, build_keel_write_patch  # noqa: E402
 from home_protocol import (  # noqa: E402
     CompositeRegistry,
     HomeBridgeError,
@@ -137,10 +138,59 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
         client = KeelClient(good_prov, self.srv.token)
         data = client.fetch_map()
         self.assertEqual(data["homeName"], "Test Home")
-        self.assertEqual(len(data["entities"]), 3)
+        self.assertEqual(len(data["entities"]), 4)
         self.assertEqual(len(data["scenes"]), 1)
         self.assertEqual(len(data["cameras"]), 1)
         self.assertEqual(data["presence"]["residentsHomeCount"], 2)
+
+        # Verify exact Keel display_api.rs write keys across domains.
+        self.assertEqual(
+            build_keel_write_patch("heater_cooler", {"targetTempC": 21.5, "fanSpeed": 60, "mode": "cool"}),
+            {"active": True, "mode": "cool", "target_c": 21.5, "rotation_speed": 60},
+        )
+        self.assertEqual(
+            build_keel_write_patch("garage_door", {"action": "open"}),
+            {"target_state": "open"},
+        )
+        self.assertEqual(
+            build_keel_write_patch("fan", {"on": True, "speed": 75, "presetMode": "auto"}),
+            {"active": True, "rotation_speed": 75, "target_state": "auto"},
+        )
+        self.assertEqual(
+            build_keel_write_patch("television", {"input": "HDMI 2", "muted": True}, capabilities={"inputs": ["HDMI 1", "HDMI 2"]}),
+            {"active_identifier": 2, "mute": True},
+        )
+        self.assertEqual(
+            build_keel_write_patch("mode_selector", {"mode": "Away"}),
+            {"Away": True},
+        )
+        self.assertEqual(
+            build_keel_write_patch("humidifier_dehumidifier", {"targetHumidity": 55}),
+            {"humidifier_threshold": 55},
+        )
+
+        # Verify real Keel entity_changed SSE delta merges into cached entity cleanly.
+        ac = next(e for e in data["entities"] if e["nativeId"] == "office_ac")
+        self.assertEqual(ac["state"]["targetTempC"], 22.0)
+        merged_ac = apply_keel_sse_entity_event(
+            ac,
+            {
+                "entity_id": "office_ac",
+                "state": {"active": True, "mode": "cool", "current_c": 23.0, "target_c": 20.5, "rotation_speed": 80},
+                "reachable": True,
+                "confirmation": "pending",
+                "pending_fields": ["target_c"],
+            },
+        )
+        self.assertEqual(merged_ac["state"]["targetTempC"], 20.5)
+        self.assertEqual(merged_ac["state"]["fanSpeed"], 80)
+        self.assertEqual(merged_ac["confirmation"], "pending")
+        self.assertEqual(merged_ac["pendingFields"], ["target_c"])
+
+        # Real heater_cooler write through FakeKeelTlsServer uses target_c.
+        ac_updated = client.set_entity("office_ac", "heater_cooler", {"targetTempC": 21.0})
+        self.assertEqual(self.srv.entities["office_ac"]["state"]["target_c"], 21.0)
+        self.assertEqual(ac_updated["state"]["targetTempC"], 21.0)
 
         # Native HK-only entity fails closed with nativeHkOnly.
         with self.assertRaises(HomeBridgeError) as hk_err:
@@ -152,7 +202,7 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
             client.set_entity("front_lock", "lock", {"locked": False})
         self.assertEqual(priv_err.exception.code, "privilegedDenied")
 
-        # Real SSE stream receives hello + live entity_changed delta.
+        # Real SSE stream receives hello + live entity_changed delta (real Keel wire shape).
         stop = threading.Event()
         seen_events: list[tuple[str, dict[str, Any]]] = []
         ready = threading.Event()
@@ -171,7 +221,39 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
         self.assertTrue(updated["state"]["on"])
         self.assertEqual(updated["state"]["brightness"], 90)
         t.join(timeout=3.0)
-        self.assertTrue(any(name == "entity_changed" for name, _ in seen_events))
+        ent_ev = next((p for n, p in seen_events if n == "entity_changed"), None)
+        self.assertIsNotNone(ent_ev)
+        self.assertEqual(ent_ev["entity_id"], "desk_lamp")
+        self.assertEqual(ent_ev["state"]["brightness"], 90)
+
+        # Verify Last-Event-ID resync_required triggers a fresh map resync in BridgeEngine.
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "home.toml"
+            kr = MemoryKeyring()
+            kr.store("keel", self.srv.url, self.srv.token)
+            cfg = default_config()
+            cfg["providers"] = [good_prov]
+            save_config(cfg, cfg_path)
+            got_resync = threading.Event()
+            snaps = 0
+
+            def emit_resync(ev: dict[str, Any]) -> None:
+                nonlocal snaps
+                if ev.get("ev") == "snapshot":
+                    snaps += 1
+                    if snaps >= 2:
+                        got_resync.set()
+
+            eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=emit_resync)
+            try:
+                eng.handle_command({"op": "start", "generation": 1})
+                time.sleep(0.3)
+                before_fetches = self.srv.map_fetch_count
+                self.srv.push_sse("resync_required", {"reason": "lagged"})
+                self.assertTrue(got_resync.wait(3.0))
+                self.assertGreater(self.srv.map_fetch_count, before_fetches)
+            finally:
+                eng.handle_command({"op": "shutdown"})
 
 
 class TestHomeAssistantWsOAuthSsidAndStills(unittest.TestCase):
@@ -204,6 +286,35 @@ class TestHomeAssistantWsOAuthSsidAndStills(unittest.TestCase):
 
     def test_ws_bootstrap_service_call_oauth_refresh_and_camera_still(self) -> None:
         prov = ProviderConfig(id="ha", kind="home_assistant", url=self.srv.url).validate()
+        # Full loopback OAuth browser callback round-trip (CSRF state rejected + valid callback accepted).
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        def simulate_browser(auth_url: str) -> None:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+            redirect = qs["redirect_uri"][0]
+            state_tok = qs["state"][0]
+            # Wrong state must be rejected with HTTP 400 (CSRF check).
+            with self.assertRaises(urllib.error.HTTPError) as bad_cb:
+                urllib.request.urlopen(f"{redirect}?code=good-code&state=wrong-state", timeout=3.0)
+            self.assertEqual(bad_cb.exception.code, 400)
+            bad_cb.exception.close()
+            # Valid state + code completes login.
+            with urllib.request.urlopen(f"{redirect}?code=good-code&state={state_tok}", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+
+        toks = oauth_login_loopback(
+            self.srv.url,
+            port=0,
+            allow_plaintext=True,
+            open_browser=False,
+            timeout=5.0,
+            on_auth_url=lambda u: threading.Thread(target=simulate_browser, args=(u,), daemon=True).start(),
+        )
+        self.assertEqual(toks["access_token"], self.srv.token)
+        self.assertEqual(toks["refresh_token"], self.srv.refresh_token)
+
         # OAuth refresh succeeds cleanly on loopback fake server.
         fresh = refresh_oauth_access_token(self.srv.url, self.srv.refresh_token)
         self.assertEqual(fresh, self.srv.token)

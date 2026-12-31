@@ -274,6 +274,51 @@ function fileUrlWithVersion(path, ts) {
   return "file://" + encoded + (ts ? ("?v=" + String(ts)) : "")
 }
 
+var ERROR_KEY_MAP = {
+  authError: "errorAuth",
+  errorAuth: "errorAuth",
+  tlsPinMismatch: "errorTlsPin",
+  tlsError: "errorTlsPin",
+  errorTlsPin: "errorTlsPin",
+  connectionError: "errorConnection",
+  errorConnection: "errorConnection",
+  privilegedDenied: "errorPrivilegedDenied",
+  errorPrivilegedDenied: "errorPrivilegedDenied",
+  nativeHkOnly: "errorNativeHkOnly",
+  errorNativeHkOnly: "errorNativeHkOnly",
+  plaintextForbidden: "errorPlaintextForbidden",
+  authCancelled: "errorAuthCancelled",
+  noKeyring: "errorNoKeyring",
+  keyringError: "errorNoKeyring",
+  timeout: "errorTimeout",
+  invalidUrl: "errorInvalidUrl",
+  invalidTlsPin: "errorInvalidTlsPin",
+  errorSessionLocked: "errorSessionLocked"
+}
+
+function errorKeyFor(code) {
+  var key = String(code || "")
+  return ERROR_KEY_MAP[key] || "errorUnknown"
+}
+
+function barPinnedLabel(entities, pinnedUids, strings, formatNumber) {
+  var pins = Array.isArray(pinnedUids) ? pinnedUids : []
+  var list = Array.isArray(entities) ? entities : []
+  if (pins.length === 0 || list.length === 0) return ""
+  var parts = []
+  for (var i = 0; i < pins.length && parts.length < 2; i++) {
+    var target = String(pins[i])
+    for (var j = 0; j < list.length; j++) {
+      if (list[j] && (list[j].uid === target || list[j].nativeId === target)) {
+        var summary = stateSummary(list[j], strings, formatNumber)
+        if (summary) parts.push(summary)
+        break
+      }
+    }
+  }
+  return parts.join(" · ")
+}
+
 function buildPreviewMock() {
   return {
     config: {

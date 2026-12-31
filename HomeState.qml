@@ -43,6 +43,7 @@ QtObject {
   property string noticeKey: ""
   property string noticeArg: ""
   property int _tagSeq: 0
+  property var _deferredIpc: []
 
   readonly property bool configured: demoMode || (Array.isArray(providers) && providers.length > 0)
   readonly property bool connected: phase === "connected"
@@ -149,6 +150,15 @@ QtObject {
       roomReadings = Array.isArray(ev.roomReadings) ? ev.roomReadings : []
       presence = ev.presence || null
       providerStatus = ev.providers || ({})
+      if (_deferredIpc.length > 0 && (entities.length > 0 || scenes.length > 0)) {
+        var pending = _deferredIpc.slice()
+        _deferredIpc = []
+        for (var d = 0; d < pending.length; d++) {
+          var job = pending[d]
+          if (job.kind === "toggle") toggleEntity(job.target, false)
+          else if (job.kind === "scene") activateScene(job.target)
+        }
+      }
       return true
     }
     if (kind === "discovered") {
@@ -221,6 +231,20 @@ QtObject {
     if (dom === "cover" || dom === "garage_door") return setEntity(ent.uid, { action: st.open ? "close" : "open" }, confirmed)
     if (dom === "media_player") return setEntity(ent.uid, { playing: !Boolean(st.playing) }, confirmed)
     return setEntity(ent.uid, { on: !Boolean(st.on) }, confirmed)
+  }
+
+  function ipcToggleEntity(uid) {
+    if (findEntity(uid)) return toggleEntity(uid, false)
+    _deferredIpc = _deferredIpc.concat([{ kind: "toggle", target: String(uid || "") }])
+    ensureBridgeStarted()
+    return true
+  }
+
+  function ipcActivateScene(sceneUidOrName) {
+    if (activateScene(sceneUidOrName)) return true
+    _deferredIpc = _deferredIpc.concat([{ kind: "scene", target: String(sceneUidOrName || "") }])
+    ensureBridgeStarted()
+    return true
   }
 
   function activateScene(sceneUidOrName) {

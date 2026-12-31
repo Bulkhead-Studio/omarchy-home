@@ -204,8 +204,20 @@ BorderSurface {
         }
         Button {
           visible: Boolean(root.caps.supportsSwing)
-          text: root.strings.t("oscillate") + (root.entState.swing ? " \u2713" : "")
+          bordered: true
+          selected: Boolean(root.entState.swing)
+          text: root.strings.t("oscillate")
           onClicked: root.ctrl.setEntity(root.entity.uid, { swing: !Boolean(root.entState.swing) }, true)
+        }
+        Repeater {
+          model: root.caps.fanModes || []
+          delegate: Button {
+            required property string modelData
+            bordered: true
+            selected: String(root.entState.fanMode || "").toLowerCase() === modelData.toLowerCase()
+            text: Model.sanitizePlainText(modelData, 16)
+            onClicked: root.ctrl.setEntity(root.entity.uid, { fanMode: modelData }, true)
+          }
         }
       }
     }
@@ -341,11 +353,26 @@ BorderSurface {
         spacing: Style.space(6)
         Button {
           visible: Boolean(root.caps.supportsPlayback)
+          bordered: true
+          text: "\u{F04AE}"
+          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "previous" }, true)
+        }
+        Button {
+          visible: Boolean(root.caps.supportsPlayback)
+          bordered: true
           text: root.entState.playing ? "\u{F03E4}" : "\u{F040A}"
           onClicked: root.ctrl.setEntity(root.entity.uid, { playing: !Boolean(root.entState.playing) }, true)
         }
         Button {
+          visible: Boolean(root.caps.supportsPlayback)
+          bordered: true
+          text: "\u{F04AD}"
+          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "next" }, true)
+        }
+        Button {
           visible: Boolean(root.caps.supportsMute)
+          bordered: true
+          selected: Boolean(root.entState.muted)
           text: root.entState.muted ? "Muted" : "Mute"
           onClicked: root.ctrl.setEntity(root.entity.uid, { muted: !Boolean(root.entState.muted) }, true)
         }

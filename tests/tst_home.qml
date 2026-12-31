@@ -141,4 +141,42 @@ TestCase {
     compare(roomSections[0].title, "Office")
     compare(roomSections[0].entities.length, 2)
   }
+
+  function test_deferred_ipc_on_demand_and_error_keys_and_bar_pin() {
+    compare(Model.errorKeyFor("tlsPinMismatch"), "errorTlsPin")
+    compare(Model.errorKeyFor("authError"), "errorAuth")
+    compare(Model.errorKeyFor("plaintextForbidden"), "errorPlaintextForbidden")
+    compare(Model.errorKeyFor("unknownCode"), "errorUnknown")
+
+    // Calling IPC toggle before bridge has loaded starts bridge and executes once snapshot arrives.
+    compare(ctrl.bridgeRunning, false)
+    verify(ctrl.ipcToggleEntity("demo:office_desk_lamp"))
+    compare(ctrl.bridgeRunning, true)
+    compare(startGens, [1])
+    compare(commands.length, 0)
+
+    var mock = Model.buildPreviewMock()
+    verify(ctrl.handleBridgeEvent({
+      protocolVersion: 1,
+      generation: 1,
+      ev: "snapshot",
+      demoMode: true,
+      entities: mock.snapshot.entities,
+      scenes: mock.snapshot.scenes,
+      cameras: mock.snapshot.cameras,
+      rooms: mock.snapshot.rooms,
+      roomReadings: mock.snapshot.roomReadings,
+      presence: mock.snapshot.presence,
+      providers: {}
+    }))
+    compare(commands.length, 1)
+    compare(commands[0].op, "set_entity")
+    compare(commands[0].uid, "demo:office_desk_lamp")
+    compare(commands[0].patch.on, false)
+
+    // Pinned bar entity label formats cleanly.
+    var fakeStrings = { t: function(k) { return k } }
+    var pinned = Model.barPinnedLabel(mock.snapshot.entities, ["demo:office_desk_lamp"], fakeStrings)
+    compare(pinned, "78%")
+  }
 }

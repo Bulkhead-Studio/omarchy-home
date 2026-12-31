@@ -53,6 +53,11 @@ Column {
       formError = "TLS pin must be 64 hex characters"
       return
     }
+    var localUrl = draftKind === "home_assistant" ? localUrlField.text.trim() : ""
+    if (localUrl !== "" && !Model.isValidUrlDraft(localUrl)) {
+      formError = "Enter a valid optional LAN server origin"
+      return
+    }
     var prov = {
       id: pid,
       kind: draftKind,

@@ -81,6 +81,8 @@ class FakeKeelTlsServer:
         self._lock = threading.Lock()
         self.allow_lock_write = False
         self.guest_mode_active = False
+        self.daemon_started_at = "2026-12-31T05:00:00Z"
+        self.map_fetch_count = 0
         self.entities: dict[str, dict[str, Any]] = {
             "desk_lamp": {
                 "id": "desk_lamp",
@@ -95,6 +97,29 @@ class FakeKeelTlsServer:
                 "confirmation": "confirmed",
                 "capabilities": {"supports_brightness": True, "supports_color_temp": True, "min_mired": 153, "max_mired": 500},
                 "state": {"on": False, "brightness": 50, "color_temp_mired": 300},
+            },
+            "office_ac": {
+                "id": "office_ac",
+                "name": "Office AC",
+                "room": "Office",
+                "kind": "heater_cooler",
+                "bridged_by_keel": True,
+                "hm_uuid": "11111111-1111-4111-8111-111111111112",
+                "privileged": False,
+                "reachable": True,
+                "controllable": True,
+                "confirmation": "confirmed",
+                "capabilities": {
+                    "min_c": 16.0,
+                    "max_c": 30.0,
+                    "temp_step": 0.5,
+                    "hvac_modes": ["off", "cool", "heat", "auto"],
+                    "supports_swing": True,
+                    "supports_fan_speed": True,
+                    "fan_modes": ["auto", "low", "high"],
+                    "power_model": "separate_active",
+                },
+                "state": {"active": True, "mode": "cool", "current_c": 24.0, "target_c": 22.0, "rotation_speed": 50, "swing": False},
             },
             "front_lock": {
                 "id": "front_lock",
@@ -170,6 +195,7 @@ class FakeKeelTlsServer:
                     return
                 parsed = urlparse(self.path)
                 if parsed.path == "/v1/map":
+                    outer.map_fetch_count += 1
                     self._send_json(
                         200,
                         {
@@ -216,7 +242,14 @@ class FakeKeelTlsServer:
                     with outer._lock:
                         outer.sse_queues.append(q)
                     stale = bool(self.headers.get("Last-Event-ID"))
-                    hello = json.dumps({"seq": 1, "cursor": "1000:1", "resync_required": stale})
+                    hello = json.dumps(
+                        {
+                            "seq": 1,
+                            "cursor": "1000:1",
+                            "daemon_started_at": outer.daemon_started_at,
+                            "resync_required": stale,
+                        }
+                    )
                     self.wfile.write(f"id: 1000:1\nevent: hello\ndata: {hello}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     try:
@@ -263,20 +296,44 @@ class FakeKeelTlsServer:
                         return
                     patch = body.get("patch") or {}
                     ent["state"].update(patch)
-                    outer.push_sse("entity_changed", {"entity": ent})
+                    # Real Keel /v1/events SSE entity_changed wire shape (http.rs:2464)
+                    outer.push_sse(
+                        "entity_changed",
+                        {
+                            "seq": 2,
+                            "entity_id": eid,
+                            "patch": patch,
+                            "state": ent["state"],
+                            "reachable": ent["reachable"],
+                            "power_gated_off": False,
+                            "booting": False,
+                            "confirmation": "confirmed",
+                            "pending_fields": [],
+                        },
+                    )
                     self._send_json(200, {"ok": True, "confirmation": "confirmed", "entity": ent})
                     return
 
                 if parsed.path.startswith("/v1/scenes/") and parsed.path.endswith("/activate"):
                     outer.entities["desk_lamp"]["state"]["on"] = True
                     outer.entities["desk_lamp"]["state"]["brightness"] = 100
-                    outer.push_sse("entity_changed", {"entity": outer.entities["desk_lamp"]})
+                    outer.push_sse(
+                        "entity_changed",
+                        {
+                            "seq": 3,
+                            "entity_id": "desk_lamp",
+                            "state": outer.entities["desk_lamp"]["state"],
+                            "reachable": True,
+                            "confirmation": "confirmed",
+                            "pending_fields": [],
+                        },
+                    )
                     self._send_json(200, {"ok": True, "status": "ok"})
                     return
 
                 if parsed.path == "/v1/presence/guest-mode":
                     outer.guest_mode_active = bool(body.get("active", False))
-                    outer.push_sse("presence_updated", {"guest_mode_active": outer.guest_mode_active})
+                    outer.push_sse("presence_changed", {"guest_mode_active": outer.guest_mode_active})
                     self._send_json(200, {"ok": True, "guest_mode_active": outer.guest_mode_active})
                     return
 

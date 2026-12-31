@@ -25,6 +25,7 @@ Panel {
 
   // favorites | rooms | scenes | cameras | settings
   property string activeTab: "rooms"
+  property bool _initialTabPicked: false
   property string searchQuery: ""
   property string expandedUid: ""
   property int selectedIndex: 0
@@ -102,8 +103,11 @@ Panel {
     if (opened) {
       selectedIndex = 0
       ctrl.panelOpened()
-      if (ctrl.favorites.length > 0 && activeTab === "rooms" && searchQuery === "") {
-        activeTab = "favorites"
+      if (!_initialTabPicked) {
+        _initialTabPicked = true
+        if (ctrl.favorites.length > 0 && searchQuery === "") {
+          activeTab = "favorites"
+        }
       }
     } else {
       expandedUid = ""
@@ -131,10 +135,10 @@ Panel {
       if (!root.previewMode) root.ctrl.sendCommand({ op: "refresh" })
     }
     function toggleEntity(uid: string): void {
-      if (!root.previewMode) root.ctrl.toggleEntity(uid, false)
+      if (!root.previewMode) root.ctrl.ipcToggleEntity(uid)
     }
     function activateScene(nameOrUid: string): void {
-      if (!root.previewMode) root.ctrl.activateScene(nameOrUid)
+      if (!root.previewMode) root.ctrl.ipcActivateScene(nameOrUid)
     }
     function setGuestMode(active: bool, ttlMinutes: int): void {
       if (!root.previewMode) root.ctrl.setGuestMode(active, ttlMinutes)
@@ -155,9 +159,12 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.ctrl.activeCount > 0 ? "\u{F02DC}" : "\u{F06A1}"
-    labelText: root.ctrl.activeCount > 0 && !vertical
-      ? Commons.I18n.formatNumber(root.ctrl.activeCount, 0)
-      : ""
+    labelText: {
+      if (vertical) return ""
+      var pinned = Model.barPinnedLabel(root.ctrl.entities, root.ctrl.barPinnedEntities, strings, Commons.I18n.formatNumber)
+      if (pinned) return pinned
+      return root.ctrl.activeCount > 0 ? Commons.I18n.formatNumber(root.ctrl.activeCount, 0) : ""
+    }
     active: root.ctrl.activeCount > 0
     activeColor: Commons.Color.accent
     tooltipText: {
@@ -374,7 +381,7 @@ Panel {
             textFormat: Text.PlainText
             text: {
               if (root.ctrl.errorCode !== "") {
-                var key = root.ctrl.errorCode
+                var key = Model.errorKeyFor(root.ctrl.errorCode)
                 return strings.t(key) !== key ? strings.t(key) : Model.sanitizePlainText(root.ctrl.errorDetail || key, 100)
               }
               return root.ctrl.noticeArg

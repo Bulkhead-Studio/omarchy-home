@@ -22,7 +22,7 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 from home_ha import HomeAssistantClient, oauth_login_loopback
-from home_keel import KeelClient
+from home_keel import KeelClient, apply_keel_sse_entity_event, project_keel_entity
 from home_protocol import (
     PROTOCOL_VERSION,
     CompositeRegistry,
@@ -144,6 +144,7 @@ class BridgeEngine:
         self._state_lock = threading.Lock()
         self._generation = 0
         self._stop_session = threading.Event()
+        self._oauth_cancel = threading.Event()
         self._threads: list[threading.Thread] = []
         self._keel_clients: dict[str, KeelClient] = {}
         self._ha_clients: dict[str, HomeAssistantClient] = {}
@@ -169,6 +170,7 @@ class BridgeEngine:
 
     def _stop_workers(self) -> None:
         self._stop_session.set()
+        self._oauth_cancel.set()
         for cli in list(self._ha_clients.values()):
             cli.close()
         for t in self._threads:
@@ -235,6 +237,7 @@ class BridgeEngine:
         token = self.keyring.lookup(prov.id, prov.url, "token") or ""
         backoff = BACKOFF_INITIAL
         cursor = ""
+        last_daemon_started = ""
         while not stop_ev.is_set() and generation == self._generation:
             with self._state_lock:
                 self._provider_phases[prov.id] = {"phase": "connecting", "kind": "keel", "error": ""}
@@ -253,21 +256,40 @@ class BridgeEngine:
                 self._publish_compiled(generation)
 
                 def on_sse(event_name: str, payload: dict[str, Any]) -> None:
+                    nonlocal last_daemon_started
                     if stop_ev.is_set() or generation != self._generation:
                         return
-                    if event_name == "hello" and payload.get("resync_required"):
-                        fresh = client.fetch_map()
-                        with self._state_lock:
-                            self._composite.update_provider_snapshot(prov.id, fresh)
-                        self._publish_compiled(generation)
-                    elif event_name == "entity_changed" and isinstance(payload.get("entity"), dict):
-                        from home_keel import project_keel_entity
-
-                        ent = project_keel_entity(prov.id, payload["entity"])
-                        with self._state_lock:
-                            self._composite.apply_entity_update(prov.id, ent)
-                        self._publish_compiled(generation)
-                    elif event_name in ("map_updated", "presence_updated"):
+                    if event_name == "hello":
+                        started = str(payload.get("daemon_started_at") or "")
+                        restarted = bool(last_daemon_started and started and started != last_daemon_started)
+                        if started:
+                            last_daemon_started = started
+                        if payload.get("resync_required") or restarted:
+                            fresh = client.fetch_map()
+                            with self._state_lock:
+                                self._composite.update_provider_snapshot(prov.id, fresh)
+                            self._publish_compiled(generation)
+                    elif event_name == "entity_changed":
+                        if isinstance(payload.get("entity"), dict):
+                            ent = project_keel_entity(prov.id, payload["entity"])
+                            with self._state_lock:
+                                self._composite.apply_entity_update(prov.id, ent)
+                            self._publish_compiled(generation)
+                        elif payload.get("entity_id"):
+                            eid = str(payload["entity_id"])
+                            with self._state_lock:
+                                existing = self._composite.find_provider_entity(prov.id, eid)
+                            if existing is not None:
+                                updated = apply_keel_sse_entity_event(existing, payload)
+                                with self._state_lock:
+                                    self._composite.apply_entity_update(prov.id, updated)
+                                self._publish_compiled(generation)
+                            else:
+                                fresh = client.fetch_map()
+                                with self._state_lock:
+                                    self._composite.update_provider_snapshot(prov.id, fresh)
+                                self._publish_compiled(generation)
+                    elif event_name in ("map_updated", "presence_changed", "presence_updated", "resync_required"):
                         fresh = client.fetch_map()
                         with self._state_lock:
                             self._composite.update_provider_snapshot(prov.id, fresh)
@@ -318,7 +340,14 @@ class BridgeEngine:
                         self._composite.apply_entity_update(prov.id, ent)
                     self._publish_compiled(generation)
 
-                client.run_event_loop(stop_ev, on_ha_change)
+                def on_ha_cam_change(cam: dict[str, Any]) -> None:
+                    if stop_ev.is_set() or generation != self._generation:
+                        return
+                    with self._state_lock:
+                        self._composite.apply_camera_update(prov.id, cam)
+                    self._publish_compiled(generation)
+
+                client.run_event_loop(stop_ev, on_ha_change, on_camera_changed=on_ha_cam_change)
             except HomeBridgeError as exc:
                 with self._state_lock:
                     self._provider_phases[prov.id] = {"phase": "error", "kind": "home_assistant", "error": exc.code}
@@ -438,7 +467,12 @@ class BridgeEngine:
             cli = self._keel_clients.get(pid)
             if not cli:
                 raise HomeBridgeError("connectionError", "Keel provider not connected")
-            updated = cli.set_entity(ent["nativeId"], ent["rawKind"], patch)
+            updated = cli.set_entity(
+                ent["nativeId"],
+                ent["rawKind"],
+                patch,
+                capabilities=ent.get("capabilities"),
+            )
             if updated:
                 with self._state_lock:
                     self._composite.apply_entity_update(pid, updated)
@@ -596,6 +630,9 @@ class BridgeEngine:
         self.start_session(self._generation + 1)
 
     def _do_oauth_login(self, raw_provider: dict[str, Any]) -> None:
+        self._oauth_cancel.set()
+        cancel_ev = threading.Event()
+        self._oauth_cancel = cancel_ev
         prov = ProviderConfig(
             id=str(raw_provider.get("id") or "ha"),
             kind="home_assistant",
@@ -609,7 +646,7 @@ class BridgeEngine:
             include_domains=list(raw_provider.get("includeDomains") or raw_provider.get("include_domains") or []),
             exclude_domains=list(raw_provider.get("excludeDomains") or raw_provider.get("exclude_domains") or []),
         ).validate()
-        toks = oauth_login_loopback(prov.url, allow_plaintext=prov.allow_plaintext)
+        toks = oauth_login_loopback(prov.url, allow_plaintext=prov.allow_plaintext, cancel_event=cancel_ev)
         if toks.get("refresh_token"):
             self.keyring.store(prov.id, prov.url, toks["refresh_token"], kind="oauth_refresh")
         if toks.get("access_token"):
@@ -647,6 +684,8 @@ def main(argv: list[str]) -> int:
 
     if action == "run":
         engine = BridgeEngine(keyring=keyring)
+        async_ops = {"discover", "oauth_login", "fetch_stills"}
+        bg_threads: list[threading.Thread] = []
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -657,9 +696,16 @@ def main(argv: list[str]) -> int:
                 continue
             if not isinstance(cmd, dict):
                 continue
+            if str(cmd.get("op") or "") in async_ops:
+                t = threading.Thread(target=engine.handle_command, args=(cmd,), daemon=True)
+                bg_threads.append(t)
+                t.start()
+                continue
             if not engine.handle_command(cmd):
                 break
         engine._stop_workers()
+        for t in bg_threads:
+            t.join(timeout=1.5)
         clear_runtime_stills()
         return 0
 

@@ -690,6 +690,28 @@ class CompositeRegistry:
                 return
         ent_list.append(entity)
 
+    def apply_camera_update(self, provider_id: str, camera: dict[str, Any]) -> None:
+        snap = self._snapshots.setdefault(
+            provider_id,
+            {"entities": [], "scenes": [], "cameras": [], "rooms": [], "presence": None},
+        )
+        cam_list = snap.setdefault("cameras", [])
+        uid = camera.get("uid")
+        for idx, existing in enumerate(cam_list):
+            if existing.get("uid") == uid:
+                cam_list[idx] = camera
+                return
+        cam_list.append(camera)
+
+    def find_provider_entity(self, provider_id: str, native_id: str) -> dict[str, Any] | None:
+        snap = self._snapshots.get(provider_id)
+        if not snap:
+            return None
+        for ent in snap.get("entities") or []:
+            if ent.get("nativeId") == native_id:
+                return dict(ent)
+        return None
+
     def remove_provider_snapshot(self, provider_id: str) -> None:
         self._snapshots.pop(provider_id, None)
 

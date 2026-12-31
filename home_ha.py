@@ -397,6 +397,10 @@ def refresh_oauth_access_token(
     return str(data["access_token"])
 
 
+class _ReusableHTTPServer(http.server.HTTPServer):
+    allow_reuse_address = True
+
+
 def oauth_login_loopback(
     base_url: str,
     *,
@@ -404,6 +408,8 @@ def oauth_login_loopback(
     allow_plaintext: bool = False,
     open_browser: bool = True,
     timeout: float = OAUTH_TIMEOUT,
+    cancel_event: threading.Event | None = None,
+    on_auth_url: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     """Run Home Assistant loopback OAuth flow, returning {refresh_token, access_token, client_id}."""
     state_nonce = secrets.token_urlsafe(24)
@@ -436,32 +442,40 @@ def oauth_login_loopback(
             self.wfile.write(b"Signed in to Omarchy Home. You can close this tab.")
             done_event.set()
 
-    server = http.server.HTTPServer(("127.0.0.1", port), CallbackHandler)
+    server = _ReusableHTTPServer(("127.0.0.1", port), CallbackHandler)
     actual_port = server.server_address[1]
     client_id = f"http://127.0.0.1:{actual_port}/"
     redirect_uri = f"http://127.0.0.1:{actual_port}/auth/callback"
     auth_url = f"{base_url.rstrip('/')}/auth/authorize?" + urlencode(
         {"client_id": client_id, "redirect_uri": redirect_uri, "state": state_nonce}
     )
-    server.timeout = 0.5
+    server.timeout = 0.25
 
     def serve() -> None:
         deadline = time.monotonic() + timeout
         while not done_event.is_set() and time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             server.handle_request()
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
-        if open_browser and shutil.which("xdg-open"):
+        if on_auth_url is not None:
+            on_auth_url(auth_url)
+        elif open_browser and shutil.which("xdg-open"):
             subprocess.Popen(["xdg-open", auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        done_event.wait(timeout)
+        deadline = time.monotonic() + timeout
+        while not done_event.is_set() and time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            done_event.wait(0.2)
     finally:
         server.server_close()
         thread.join(timeout=2.0)
 
     if "code" not in result_box:
-        raise HomeBridgeError("authCancelled", "Home Assistant browser sign-in timed out")
+        raise HomeBridgeError("authCancelled", "Home Assistant browser sign-in cancelled or timed out")
 
     tok = exchange_oauth_token(
         base_url,
@@ -977,6 +991,8 @@ class HomeAssistantClient:
         self,
         stop_event: threading.Event,
         on_entity_changed: Callable[[dict[str, Any]], None],
+        *,
+        on_camera_changed: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         ws = self._ws
         if ws is None:
@@ -1015,7 +1031,7 @@ class HomeAssistantClient:
                 new_state = ev_data.get("new_state")
                 if isinstance(new_state, dict):
                     eid = str(new_state.get("entity_id") or "")
-                    ent, _sc, _cam = project_ha_entity(
+                    ent, _sc, cam = project_ha_entity(
                         self.provider.id,
                         new_state,
                         area_name=self._area_by_entity.get(eid, ""),
@@ -1023,6 +1039,8 @@ class HomeAssistantClient:
                     )
                     if ent:
                         on_entity_changed(ent)
+                    elif cam and on_camera_changed is not None:
+                        on_camera_changed(cam)
 
     def call_service(self, domain: str, service: str, service_data: dict[str, Any]) -> None:
         ws = self._ws
