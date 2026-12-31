@@ -70,6 +70,8 @@ QtObject {
     }
     onExited: {
       homeCtrl.bridgeRunning = false
+      homeCtrl.settingsTag = ""
+      homeCtrl.discoverTag = ""
       if (homeCtrl.openPanels > 0 || homeCtrl.needsPersistentBridge) {
         homeCtrl.phase = "error"
         if (!homeCtrl.errorCode) homeCtrl.errorCode = "errorConnection"

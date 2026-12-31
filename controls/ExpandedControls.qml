@@ -81,7 +81,7 @@ BorderSurface {
         integer: true
         value: Number(root.entState.brightness !== undefined ? root.entState.brightness : 100)
         onReleased: function(v) {
-          root.ctrl.setEntity(root.entity.uid, { on: true, brightness: Math.round(v) }, true)
+          root.ctrl.setEntity(root.entity.uid, { on: true, brightness: Math.round(v) }, false)
         }
       }
 
@@ -115,7 +115,7 @@ BorderSurface {
         integer: true
         value: Number(root.entState.colorTempMired || 300)
         onReleased: function(v) {
-          root.ctrl.setEntity(root.entity.uid, { on: true, colorTempMired: Math.round(v) }, true)
+          root.ctrl.setEntity(root.entity.uid, { on: true, colorTempMired: Math.round(v) }, false)
         }
       }
 
@@ -135,7 +135,7 @@ BorderSurface {
             MouseArea {
               anchors.fill: parent
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.ctrl.setEntity(root.entity.uid, { on: true, hue: modelData.h, saturation: modelData.s }, true)
+              onClicked: root.ctrl.setEntity(root.entity.uid, { on: true, hue: modelData.h, saturation: modelData.s }, false)
             }
           }
         }
@@ -167,7 +167,7 @@ BorderSurface {
             var step = Number(root.caps.tempStep || 0.5)
             var minC = Number(root.caps.minC || 16)
             var nextT = Math.max(minC, Number(root.entState.targetTempC || 22) - step)
-            root.ctrl.setEntity(root.entity.uid, { targetTempC: nextT }, true)
+            root.ctrl.setEntity(root.entity.uid, { targetTempC: nextT }, false)
           }
         }
         Text {
@@ -186,7 +186,7 @@ BorderSurface {
             var step = Number(root.caps.tempStep || 0.5)
             var maxC = Number(root.caps.maxC || 30)
             var nextT = Math.min(maxC, Number(root.entState.targetTempC || 22) + step)
-            root.ctrl.setEntity(root.entity.uid, { targetTempC: nextT }, true)
+            root.ctrl.setEntity(root.entity.uid, { targetTempC: nextT }, false)
           }
         }
       }
@@ -199,7 +199,7 @@ BorderSurface {
           delegate: Button {
             required property string modelData
             text: Model.sanitizePlainText(modelData, 16)
-            onClicked: root.ctrl.setEntity(root.entity.uid, { mode: modelData }, true)
+            onClicked: root.ctrl.setEntity(root.entity.uid, { mode: modelData }, false)
           }
         }
         Button {
@@ -207,7 +207,7 @@ BorderSurface {
           bordered: true
           selected: Boolean(root.entState.swing)
           text: root.strings.t("oscillate")
-          onClicked: root.ctrl.setEntity(root.entity.uid, { swing: !Boolean(root.entState.swing) }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { swing: !Boolean(root.entState.swing) }, false)
         }
         Repeater {
           model: root.caps.fanModes || []
@@ -216,7 +216,7 @@ BorderSurface {
             bordered: true
             selected: String(root.entState.fanMode || "").toLowerCase() === modelData.toLowerCase()
             text: Model.sanitizePlainText(modelData, 16)
-            onClicked: root.ctrl.setEntity(root.entity.uid, { fanMode: modelData }, true)
+            onClicked: root.ctrl.setEntity(root.entity.uid, { fanMode: modelData }, false)
           }
         }
       }
@@ -258,7 +258,7 @@ BorderSurface {
         integer: true
         value: Number(root.entState.speed || 0)
         onReleased: function(v) {
-          root.ctrl.setEntity(root.entity.uid, { on: v > 0, speed: Math.round(v) }, true)
+          root.ctrl.setEntity(root.entity.uid, { on: v > 0, speed: Math.round(v) }, false)
         }
       }
 
@@ -269,14 +269,14 @@ BorderSurface {
         Button {
           visible: Boolean(root.caps.supportsSwing)
           text: root.strings.t("oscillate") + (root.entState.swing ? " \u2713" : "")
-          onClicked: root.ctrl.setEntity(root.entity.uid, { swing: !Boolean(root.entState.swing) }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { swing: !Boolean(root.entState.swing) }, false)
         }
         Repeater {
           model: root.caps.presetModes || []
           delegate: Button {
             required property string modelData
             text: Model.sanitizePlainText(modelData, 16)
-            onClicked: root.ctrl.setEntity(root.entity.uid, { presetMode: modelData }, true)
+            onClicked: root.ctrl.setEntity(root.entity.uid, { presetMode: modelData }, false)
           }
         }
       }
@@ -298,7 +298,7 @@ BorderSurface {
         Button {
           visible: Boolean(root.caps.supportsStop)
           text: root.strings.t("btnStop")
-          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "stop" }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "stop" }, false)
         }
         Button {
           text: root.strings.t("btnClose")
@@ -315,7 +315,7 @@ BorderSurface {
         integer: true
         value: Number(root.entState.position || 0)
         onReleased: function(v) {
-          root.ctrl.setEntity(root.entity.uid, { position: Math.round(v) }, true)
+          root.ctrl.setEntity(root.entity.uid, { position: Math.round(v) }, false)
         }
       }
     }
@@ -337,7 +337,7 @@ BorderSurface {
         delegate: Button {
           required property int modelData
           text: Commons.I18n.formatNumber(modelData, 0) + "m"
-          onClicked: root.ctrl.setEntity(root.entity.uid, { on: true, duration: modelData * 60 }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { on: true, duration: modelData * 60 }, false)
         }
       }
     }
@@ -355,26 +355,26 @@ BorderSurface {
           visible: Boolean(root.caps.supportsPlayback)
           bordered: true
           text: "\u{F04AE}"
-          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "previous" }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "previous" }, false)
         }
         Button {
           visible: Boolean(root.caps.supportsPlayback)
           bordered: true
           text: root.entState.playing ? "\u{F03E4}" : "\u{F040A}"
-          onClicked: root.ctrl.setEntity(root.entity.uid, { playing: !Boolean(root.entState.playing) }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { playing: !Boolean(root.entState.playing) }, false)
         }
         Button {
           visible: Boolean(root.caps.supportsPlayback)
           bordered: true
           text: "\u{F04AD}"
-          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "next" }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { action: "next" }, false)
         }
         Button {
           visible: Boolean(root.caps.supportsMute)
           bordered: true
           selected: Boolean(root.entState.muted)
           text: root.entState.muted ? "Muted" : "Mute"
-          onClicked: root.ctrl.setEntity(root.entity.uid, { muted: !Boolean(root.entState.muted) }, true)
+          onClicked: root.ctrl.setEntity(root.entity.uid, { muted: !Boolean(root.entState.muted) }, false)
         }
         Item { Layout.fillWidth: true }
         Text {
@@ -397,7 +397,7 @@ BorderSurface {
         integer: true
         value: Number(root.entState.volume || 0)
         onReleased: function(v) {
-          root.ctrl.setEntity(root.entity.uid, { volume: Math.round(v) }, true)
+          root.ctrl.setEntity(root.entity.uid, { volume: Math.round(v) }, false)
         }
       }
       Flow {
@@ -409,7 +409,7 @@ BorderSurface {
           delegate: Button {
             required property string modelData
             text: Model.sanitizePlainText(modelData, 20)
-            onClicked: root.ctrl.setEntity(root.entity.uid, { input: modelData }, true)
+            onClicked: root.ctrl.setEntity(root.entity.uid, { input: modelData }, false)
           }
         }
       }
@@ -436,7 +436,7 @@ BorderSurface {
         delegate: Button {
           required property string modelData
           text: Model.sanitizePlainText(modelData, 24)
-          onClicked: root.ctrl.setEntity(root.entity.uid, { mode: modelData }, root.dom === "select")
+          onClicked: root.ctrl.setEntity(root.entity.uid, { mode: modelData }, false)
         }
       }
     }

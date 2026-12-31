@@ -142,6 +142,9 @@ class BridgeEngine:
         self._emit_fn = emit_fn
         self._emit_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        # QML owns the wire generation for the lifetime of its process. A
+        # settings change restarts workers inside that same generation.
+        self._wire_generation = 0
         self._generation = 0
         self._stop_session = threading.Event()
         self._oauth_cancel = threading.Event()
@@ -159,7 +162,9 @@ class BridgeEngine:
     def emit(self, event: dict[str, Any], *, generation: int | None = None) -> None:
         payload = dict(event)
         payload["protocolVersion"] = PROTOCOL_VERSION
-        payload["generation"] = self._generation if generation is None else generation
+        if generation is not None and generation != self._generation:
+            return
+        payload["generation"] = self._wire_generation
         if self._emit_fn is not None:
             self._emit_fn(payload)
             return
@@ -240,14 +245,19 @@ class BridgeEngine:
         last_daemon_started = ""
         while not stop_ev.is_set() and generation == self._generation:
             with self._state_lock:
+                if stop_ev.is_set() or generation != self._generation:
+                    return
                 self._provider_phases[prov.id] = {"phase": "connecting", "kind": "keel", "error": ""}
             self._update_phase(generation)
             try:
                 client = KeelClient(prov, token)
-                self._keel_clients[prov.id] = client
+                with self._state_lock:
+                    if stop_ev.is_set() or generation != self._generation:
+                        return
+                    self._keel_clients[prov.id] = client
                 snap = client.fetch_map()
                 with self._state_lock:
-                    if generation != self._generation:
+                    if stop_ev.is_set() or generation != self._generation:
                         return
                     self._composite.update_provider_snapshot(prov.id, snap)
                     self._provider_phases[prov.id] = {"phase": "connected", "kind": "keel", "error": ""}
@@ -264,40 +274,40 @@ class BridgeEngine:
                         restarted = bool(last_daemon_started and started and started != last_daemon_started)
                         if started:
                             last_daemon_started = started
-                        if payload.get("resync_required") or restarted:
-                            fresh = client.fetch_map()
-                            with self._state_lock:
-                                self._composite.update_provider_snapshot(prov.id, fresh)
-                            self._publish_compiled(generation)
+                        if not (payload.get("resync_required") or restarted):
+                            return
                     elif event_name == "entity_changed":
-                        if isinstance(payload.get("entity"), dict):
-                            ent = project_keel_entity(prov.id, payload["entity"])
-                            with self._state_lock:
-                                self._composite.apply_entity_update(prov.id, ent)
-                            self._publish_compiled(generation)
-                        elif payload.get("entity_id"):
-                            eid = str(payload["entity_id"])
-                            with self._state_lock:
-                                existing = self._composite.find_provider_entity(prov.id, eid)
-                            if existing is not None:
-                                updated = apply_keel_sse_entity_event(existing, payload)
-                                with self._state_lock:
-                                    self._composite.apply_entity_update(prov.id, updated)
-                                self._publish_compiled(generation)
-                            else:
-                                fresh = client.fetch_map()
-                                with self._state_lock:
-                                    self._composite.update_provider_snapshot(prov.id, fresh)
-                                self._publish_compiled(generation)
-                    elif event_name in ("map_updated", "presence_changed", "presence_updated", "resync_required"):
-                        fresh = client.fetch_map()
                         with self._state_lock:
-                            self._composite.update_provider_snapshot(prov.id, fresh)
-                        self._publish_compiled(generation)
+                            if stop_ev.is_set() or generation != self._generation:
+                                return
+                            if isinstance(payload.get("entity"), dict):
+                                updated = project_keel_entity(prov.id, payload["entity"])
+                            elif payload.get("entity_id"):
+                                existing = self._composite.find_provider_entity(prov.id, str(payload["entity_id"]))
+                                updated = apply_keel_sse_entity_event(existing, payload) if existing else None
+                            else:
+                                return
+                            if updated:
+                                self._composite.apply_entity_update(prov.id, updated)
+                        if updated:
+                            self._publish_compiled(generation)
+                            return
+                    elif event_name not in ("map_updated", "presence_changed", "presence_updated", "resync_required"):
+                        return
+
+                    # Unknown entity, changed topology/presence, or a stream gap.
+                    fresh = client.fetch_map()
+                    with self._state_lock:
+                        if stop_ev.is_set() or generation != self._generation:
+                            return
+                        self._composite.update_provider_snapshot(prov.id, fresh)
+                    self._publish_compiled(generation)
 
                 cursor = client.stream_events(stop_ev, on_sse, last_event_id=cursor)
             except HomeBridgeError as exc:
                 with self._state_lock:
+                    if stop_ev.is_set() or generation != self._generation:
+                        return
                     self._provider_phases[prov.id] = {"phase": "error", "kind": "keel", "error": exc.code}
                 self._update_phase(generation)
                 if exc.code in ("authError", "tlsPinMismatch", "plaintextForbidden"):
@@ -308,18 +318,23 @@ class BridgeEngine:
 
     def _run_ha_worker(self, prov: ProviderConfig, generation: int, stop_ev: threading.Event) -> None:
         token = self.keyring.lookup(prov.id, prov.url, "token") or ""
-        refresh_tok = self.keyring.lookup(prov.id, prov.url, "oauth_refresh") or ""
+        refresh_tok = (self.keyring.lookup(prov.id, prov.url, "oauth_refresh") or "") if prov.auth_mode == "oauth" else ""
         backoff = BACKOFF_INITIAL
         while not stop_ev.is_set() and generation == self._generation:
             with self._state_lock:
+                if stop_ev.is_set() or generation != self._generation:
+                    return
                 self._provider_phases[prov.id] = {"phase": "connecting", "kind": "home_assistant", "error": ""}
             self._update_phase(generation)
             client = HomeAssistantClient(prov, token, refresh_token=refresh_tok)
-            self._ha_clients[prov.id] = client
+            with self._state_lock:
+                if stop_ev.is_set() or generation != self._generation:
+                    return
+                self._ha_clients[prov.id] = client
             try:
                 snap = client.connect_and_bootstrap()
                 with self._state_lock:
-                    if generation != self._generation:
+                    if stop_ev.is_set() or generation != self._generation:
                         client.close()
                         return
                     self._composite.update_provider_snapshot(prov.id, snap)
@@ -334,22 +349,24 @@ class BridgeEngine:
                 self._publish_compiled(generation)
 
                 def on_ha_change(ent: dict[str, Any]) -> None:
-                    if stop_ev.is_set() or generation != self._generation:
-                        return
                     with self._state_lock:
+                        if stop_ev.is_set() or generation != self._generation:
+                            return
                         self._composite.apply_entity_update(prov.id, ent)
                     self._publish_compiled(generation)
 
                 def on_ha_cam_change(cam: dict[str, Any]) -> None:
-                    if stop_ev.is_set() or generation != self._generation:
-                        return
                     with self._state_lock:
+                        if stop_ev.is_set() or generation != self._generation:
+                            return
                         self._composite.apply_camera_update(prov.id, cam)
                     self._publish_compiled(generation)
 
                 client.run_event_loop(stop_ev, on_ha_change, on_camera_changed=on_ha_cam_change)
             except HomeBridgeError as exc:
                 with self._state_lock:
+                    if stop_ev.is_set() or generation != self._generation:
+                        return
                     self._provider_phases[prov.id] = {"phase": "error", "kind": "home_assistant", "error": exc.code}
                 self._update_phase(generation)
                 if exc.code in ("authError", "plaintextForbidden"):
@@ -360,10 +377,16 @@ class BridgeEngine:
                 return
             backoff = min(BACKOFF_MAX, backoff * 2.0)
 
-    def start_session(self, generation: int) -> None:
+    def start_session(self, wire_generation: int | None = None) -> None:
         self._stop_workers()
         with self._state_lock:
-            self._generation = generation
+            if wire_generation is not None:
+                self._wire_generation = wire_generation
+            self._generation += 1
+            generation = self._generation
+            self._entity_index.clear()
+            self._scene_index.clear()
+            self._camera_index.clear()
             self._cfg = load_config(self.config_path)
             self._composite = CompositeRegistry(self._cfg["providers"], self._cfg["merge_rules"])
             self._stop_session = threading.Event()
@@ -382,6 +405,9 @@ class BridgeEngine:
             self._publish_compiled(generation)
             return
 
+        if wire_generation is None:
+            # Never keep a removed provider or demo device operable while reconnecting.
+            self._publish_compiled(generation)
         for prov in active_providers:
             target = self._run_keel_worker if prov.kind == "keel" else self._run_ha_worker
             t = threading.Thread(target=target, args=(prov, generation, stop_ev), daemon=True)
@@ -391,7 +417,9 @@ class BridgeEngine:
     def handle_command(self, cmd: dict[str, Any]) -> bool:
         op = str(cmd.get("op") or "")
         tag = sanitize_text(cmd.get("tag") or "", 48)
-        gen = int(cmd.get("generation", self._generation))
+        gen = int(cmd.get("generation", self._wire_generation))
+        if op != "start" and gen != self._wire_generation:
+            return True
 
         if op == "shutdown":
             self._stop_workers()
@@ -402,7 +430,7 @@ class BridgeEngine:
             if op == "start":
                 self.start_session(gen)
             elif op == "refresh":
-                self.start_session(self._generation)
+                self.start_session()
             elif op == "clear_stills":
                 clear_runtime_stills()
             elif op == "discover":
@@ -583,11 +611,11 @@ class BridgeEngine:
             if "refreshSeconds" in patch["cameras"]:
                 cfg["cameras"]["refresh_seconds"] = max(2, min(60, int(patch["cameras"]["refreshSeconds"])))
         save_config(cfg, self.config_path)
-        self._cfg = cfg
-        self.emit({"ev": "config", "config": config_for_ui(cfg, self.keyring)})
         if reconnect:
-            self.start_session(self._generation + 1)
+            self.start_session()
         else:
+            self._cfg = cfg
+            self.emit({"ev": "config", "config": config_for_ui(cfg, self.keyring)})
             self._publish_compiled(self._generation)
 
     def _do_upsert_provider(self, raw_provider: dict[str, Any], secret: str) -> None:
@@ -618,7 +646,7 @@ class BridgeEngine:
         cfg["providers"] = providers
         cfg["demo_mode"] = False
         save_config(cfg, self.config_path)
-        self.start_session(self._generation + 1)
+        self.start_session()
 
     def _do_remove_provider(self, provider_id: str) -> None:
         cfg = load_config(self.config_path)
@@ -627,7 +655,7 @@ class BridgeEngine:
             self.keyring.clear_provider(target.id, target.url)
             cfg["providers"] = [p for p in cfg["providers"] if p.id != provider_id]
             save_config(cfg, self.config_path)
-        self.start_session(self._generation + 1)
+        self.start_session()
 
     def _do_oauth_login(self, raw_provider: dict[str, Any]) -> None:
         self._oauth_cancel.set()
@@ -643,6 +671,8 @@ class BridgeEngine:
             trusted_networks=list(raw_provider.get("trustedNetworks") or raw_provider.get("trusted_networks") or []),
             allow_plaintext=bool(raw_provider.get("allowPlaintext", raw_provider.get("allow_plaintext", False))),
             auth_mode="oauth",
+            enabled=bool(raw_provider.get("enabled", True)),
+            exclude_entities=list(raw_provider.get("excludeEntities") or []),
             include_domains=list(raw_provider.get("includeDomains") or raw_provider.get("include_domains") or []),
             exclude_domains=list(raw_provider.get("excludeDomains") or raw_provider.get("exclude_domains") or []),
         ).validate()
@@ -659,7 +689,7 @@ class BridgeEngine:
         self.keyring.clear_all()
         cfg = default_config()
         save_config(cfg, self.config_path)
-        self.start_session(self._generation + 1)
+        self.start_session()
 
 
 def main(argv: list[str]) -> int:

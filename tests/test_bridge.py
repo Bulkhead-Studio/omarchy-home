@@ -439,6 +439,48 @@ class TestHybridCompositeAndBridgeEngine(unittest.TestCase):
             keel_srv.close()
             ha_srv.close()
 
+    def test_settings_reconnect_preserves_ui_generation_and_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "home.toml"
+            events: list[dict[str, Any]] = []
+            keyring = MemoryKeyring()
+            engine = BridgeEngine(config_path=path, keyring=keyring, emit_fn=events.append)
+
+            def command(op: str, **kwargs: Any) -> None:
+                events.clear()
+                engine.handle_command(dict(op=op, tag=op, generation=17, **kwargs))
+                self.assertTrue(events)
+                self.assertTrue(all(e["generation"] == 17 for e in events))
+                if op != "start":
+                    self.assertTrue(events[-1].get("ok"), events[-1])
+
+            command("start")
+            command("save_preferences", patch={"demoMode": True})
+            self.assertTrue(any(e.get("demoMode") and e.get("entities") for e in events))
+            command("set_entity", uid="demo:office_desk_lamp", patch={"brightness": 46})
+            command("save_preferences", patch={"connectionMode": "persistent"})
+            self.assertEqual(load_config(path)["connection_mode"], "persistent")
+            provider = ProviderConfig(id="test", kind="keel", name="Example", url="https://keel.example",
+                                      enabled=False, tls_pin_sha256="a" * 64, exclude_entities=["one"])
+            command("upsert_provider", provider=provider.to_dict(), secret="temporary-value")
+            config = next(e["config"] for e in events if e["ev"] == "config")
+            self.assertFalse(config["demoMode"])
+            self.assertNotIn("temporary-value", str(events))
+            edited = config["providers"][0]
+            edited["priority"] = 0
+            command("upsert_provider", provider=edited, secret="")
+            saved = load_config(path)["providers"][0]
+            self.assertEqual((saved.priority, saved.name, saved.exclude_entities), (0, "Example", ["one"]))
+            self.assertEqual(keyring.lookup("test", provider.url), "temporary-value")
+            engine.handle_command({"op": "remove_provider", "generation": 16, "providerId": "test"})
+            self.assertTrue(load_config(path)["providers"])
+            command("remove_provider", providerId="test")
+            self.assertFalse(load_config(path)["providers"])
+            self.assertFalse(keyring.has_secret("test", provider.url))
+            command("save_preferences", patch={"demoMode": True})
+            command("save_preferences", patch={"demoMode": False})
+            self.assertEqual(next(e["entities"] for e in events if e["ev"] == "snapshot"), [])
+
     def test_demo_mode_works_offline_and_mutates_entities(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "home.toml"

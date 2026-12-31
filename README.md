@@ -24,8 +24,12 @@ Built to live cleanly side-by-side with **[Omarchy Scrypted](https://github.com/
 | Connect Keel | Add a Keel `[[clients]]` (`role = "display"`) entry on your daemon, click **Discover** (or enter `https://192.0.2.10:7421`), paste the 64-hex ADR-056 TLS leaf pin and display bearer token. |
 | Connect Home Assistant | Click **Discover**, sign in via **1-click browser OAuth** (or paste a Long-Lived Access Token), and optionally configure a `local_url` guarded by `trusted_networks` Wi-Fi SSIDs. |
 | Run hybrid (Keel + HA) | Declare multiple `[[providers]]` in `~/.config/omarchy/home.toml` with `priority`, `include_domains`/`exclude_domains`, and `hm_uuid` deduplication. |
-| Navigate by keyboard | `↑`/`↓` or `j`/`k` move rows, `←`/`→` switch tabs or adjust sliders, `Enter` toggles/activates, `E` expands controls, `/` searches, `S` opens settings, `R` refreshes, `Esc` closes. |
+| Browse Rooms | Select a room to adjust brightness and temperature directly. Click a power icon to toggle, the tile body for details, or **All** for the complete list. Right-click a device to star it. Starred lights and thermostats take priority for direct controls. |
+| Edit a connection | Open **Settings** and select the provider. Leave the token blank to keep its saved credential at the same server address. **Add provider** opens a separate form. |
+| Navigate by keyboard | Arrow keys move through tiles. `j` and `k` step between items. `Tab` switches tabs, `Enter` activates, `Space` toggles, `E` expands controls, `F` stars a device, `/` searches, `S` opens Settings, `R` refreshes and `Esc` goes back or closes. |
 | Live alongside Scrypted | Set `[cameras] mode = "scrypted-handoff"` (or choose it in Settings) so Keel room camera entries launch `omarchy-shell studio.bulkhead.scrypted pip "<camera>"`. |
+
+![Sample Home room controls](preview.png)
 
 ## Install
 

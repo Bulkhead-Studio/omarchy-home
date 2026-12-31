@@ -40,6 +40,10 @@ QtObject {
   property int stillEpoch: 0
 
   property string pendingConfirmUid: ""
+  property var pendingPatch: null
+  property string settingsTag: ""
+  property string discoverTag: ""
+  signal settingsFinished(string operation, bool success)
   property string noticeKey: ""
   property string noticeArg: ""
   property int _tagSeq: 0
@@ -162,6 +166,8 @@ QtObject {
       return true
     }
     if (kind === "discovered") {
+      discoverTag = ""
+      noticeKey = ev.servers && ev.servers.length ? "" : "noticeNoneFound"
       discoveredServers = Array.isArray(ev.servers) ? ev.servers : []
       return true
     }
@@ -173,6 +179,14 @@ QtObject {
       return true
     }
     if (kind === "result") {
+      if (ev.tag && ev.tag === discoverTag) discoverTag = ""
+      if (ev.tag && ev.tag === settingsTag) {
+        settingsTag = ""
+        var operation = ev.tag.split("-")[0]
+        noticeKey = ev.ok ? (operation === "signout_all" ? "noticeSignedOut" : "noticeSaved") : ""
+        noticeArg = ""
+        settingsFinished(operation, Boolean(ev.ok))
+      }
       if (!ev.ok) {
         errorCode = String(ev.error || "errorUnknown")
         errorDetail = Model.sanitizePlainText(ev.detail || "", 120)
@@ -196,7 +210,7 @@ QtObject {
   function setEntity(uid, patch, confirmed) {
     var ent = findEntity(uid)
     if (!ent) return false
-    if (!ent.controllable || ent.nativeHkOnly) {
+    if (!ent.controllable || ent.readOnly || ent.nativeHkOnly || !ent.reachable) {
       errorCode = "errorNativeHkOnly"
       return false
     }
@@ -206,6 +220,7 @@ QtObject {
         return false
       }
       if (!confirmed) {
+        pendingPatch = patch
         pendingConfirmUid = ent.uid
         return false
       }
@@ -222,15 +237,32 @@ QtObject {
     if (!ent) return false
     var dom = String(ent.domain || "")
     var st = ent.state || {}
+    if (!ent.controllable || ent.readOnly || ent.nativeHkOnly || !ent.reachable) return false
     if (dom === "button") {
+      if (ent.privileged && sessionLocked) {
+        errorCode = "errorSessionLocked"
+        return false
+      }
+      if (ent.privileged && !confirmed) {
+        pendingPatch = null
+        pendingConfirmUid = ent.uid
+        return false
+      }
+      pendingConfirmUid = ""
       sendCommand({ op: "trigger_entity", uid: ent.uid, button: 1, press: "single" })
       noticeKey = "noticeActionSent"
       return true
     }
     if (dom === "lock") return setEntity(ent.uid, { locked: !Boolean(st.locked) }, confirmed)
     if (dom === "cover" || dom === "garage_door") return setEntity(ent.uid, { action: st.open ? "close" : "open" }, confirmed)
-    if (dom === "media_player") return setEntity(ent.uid, { playing: !Boolean(st.playing) }, confirmed)
+    if (dom === "media_player" && ent.rawKind !== "television") return setEntity(ent.uid, { playing: !Boolean(st.playing) }, confirmed)
     return setEntity(ent.uid, { on: !Boolean(st.on) }, confirmed)
+  }
+
+  function confirmPending() {
+    if (!pendingConfirmUid) return false
+    return pendingPatch ? setEntity(pendingConfirmUid, pendingPatch, true)
+                        : toggleEntity(pendingConfirmUid, true)
   }
 
   function ipcToggleEntity(uid) {
@@ -295,36 +327,36 @@ QtObject {
     return favorites.indexOf(String(uid || "")) >= 0
   }
 
+  function updateSettings(command) {
+    if (settingsTag) return
+    errorCode = ""
+    noticeKey = ""
+    settingsTag = sendCommand(command)
+  }
+
   function savePreferences(patch) {
-    sendCommand({ op: "save_preferences", patch: patch })
-    noticeKey = "noticeSaved"
-    noticeArg = ""
+    updateSettings({ op: "save_preferences", patch: patch })
   }
 
   function upsertProvider(providerObj, secret) {
-    sendCommand({ op: "upsert_provider", provider: providerObj, secret: String(secret || "") })
-    noticeKey = "noticeSaved"
-    noticeArg = ""
+    updateSettings({ op: "upsert_provider", provider: providerObj, secret: String(secret || "") })
   }
 
   function removeProvider(providerId) {
-    sendCommand({ op: "remove_provider", providerId: String(providerId || "") })
-    noticeKey = "noticeSaved"
-    noticeArg = ""
+    updateSettings({ op: "remove_provider", providerId: String(providerId || "") })
   }
 
   function startOAuthLogin(providerObj) {
-    sendCommand({ op: "oauth_login", provider: providerObj })
+    updateSettings({ op: "oauth_login", provider: providerObj })
   }
 
   function discoverLan() {
-    sendCommand({ op: "discover" })
+    discoveredServers = []
+    discoverTag = sendCommand({ op: "discover" })
   }
 
   function signOutAll() {
-    sendCommand({ op: "signout_all" })
-    noticeKey = "noticeSignedOut"
-    noticeArg = ""
+    updateSettings({ op: "signout_all" })
   }
 
   function launchScryptedPip(cameraName) {

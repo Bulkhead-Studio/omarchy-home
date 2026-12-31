@@ -156,6 +156,7 @@ function stateSummary(entity, strings, formatNumber) {
   }
   if (dom === "switch" || dom === "outlet") return st.on ? strings.t("stateOn") : strings.t("stateOff")
   if (dom === "climate") {
+    if (st.on === false) return strings.t("stateOff")
     var parts = []
     if (st.targetTempC !== undefined && st.targetTempC !== null) parts.push(fmt(st.targetTempC, 1) + "\u00b0C")
     if (st.mode) parts.push(sanitizePlainText(st.mode, 16))
@@ -186,11 +187,11 @@ function stateSummary(entity, strings, formatNumber) {
   if (dom === "media_player") {
     var mp = []
     if (st.mediaTitle) mp.push(sanitizePlainText(st.mediaTitle, 24))
-    else mp.push(st.playing ? strings.t("stateOn") : strings.t("stateOff"))
+    else mp.push((st.playing || st.on) ? strings.t("stateOn") : strings.t("stateOff"))
     if (st.volume !== undefined && st.volume !== null) mp.push(fmt(st.volume, 0) + "%")
     return mp.join(" \u00b7 ")
   }
-  if (dom === "select") return sanitizePlainText(st.mode || "", 24)
+  if (dom === "select") return st.mode ? sanitizePlainText(st.mode, 24) : strings.t("chooseMode")
   if (dom === "button") return strings.t("btnPress")
   if (dom === "binary_sensor") return st.detected ? strings.t("stateOn") : strings.t("stateOff")
   if (st.value !== undefined && st.value !== null) {
@@ -226,11 +227,8 @@ function filterAndGroupEntities(entities, favorites, hiddenEntities, tab, query,
     var ent = list[k]
     if (!ent || !ent.uid) continue
     if (hidSet[ent.uid]) continue
-    // Environmental sensors live cleanly in Room Readings unless searched or starred.
-    var isEnv = ent.domain === "temperature" || ent.domain === "humidity" || ent.domain === "co2"
-      || ent.domain === "air_quality" || ent.domain === "illuminance" || ent.domain === "pressure"
     if (tab === "favorites" && !favSet[ent.uid]) continue
-    if (tab === "rooms" && (isEnv || ent.nativeHkOnly) && !q && !favSet[ent.uid]) continue
+    if (tab === "rooms" && ent.nativeHkOnly && !q && !favSet[ent.uid]) continue
     if (q) {
       var hay = (String(ent.name || "") + " " + String(ent.room || "") + " " + String(ent.domain || "")).toLowerCase()
       if (hay.indexOf(q) === -1) continue
@@ -438,4 +436,100 @@ function buildPreviewMock() {
       ]
     }
   }
+}
+
+// Room categories are a visual hint only. Always route actions by canonical UID.
+var ROOM_ICONS = [
+  [/living|lounge|family room/, "\u{F156D}"], [/kitchen|dining/, "\u{F0A70}"],
+  [/garden|yard|patio|terrace/, "\u{F09F2}"], [/gym|fitness/, "\u{F01E6}"],
+  [/entrance|entry|foyer/, "\u{F081A}"], [/hall|stairs/, "\u{F17C9}"],
+  [/bath|toilet/, "\u{F1819}"], [/shower/, "\u{F09A1}"],
+  [/kids|child|nursery/, "\u{F128D}"], [/bedroom/, "\u{F0FD1}"],
+  [/office|desk/, "\u{F1239}"], [/study|library/, "\u{F125F}"],
+  [/garage/, "\u{F06D9}"], [/lab/, "\u{F0096}"], [/automation/, "\u{F06D5}"]
+]
+
+function roomCategory(name) {
+  for (var i = 0; i < ROOM_ICONS.length; i++)
+    if (ROOM_ICONS[i][0].test(name.toLowerCase())) return i
+  return ROOM_ICONS.length
+}
+
+function roomsFor(entities, favorites, hidden, groupBy) {
+  var groups = filterAndGroupEntities(entities, favorites, hidden, "rooms", "", groupBy)
+  for (var g of groups) {
+    var cat = roomCategory(g.title)
+    g.icon = groupBy === "domain" ? domainGlyph(g.entities[0])
+      : (ROOM_ICONS[cat] ? ROOM_ICONS[cat][1] : "\u{F11D9}")
+    g.active = countActiveEntities(g.entities)
+    var available = g.entities.filter(function(e) { return e.controllable && e.reachable && !e.readOnly && !e.nativeHkOnly })
+    g.available = available.length
+    g.actions = available.filter(function(e) { return e.domain === "button" || (e.domain === "switch" && e.privileged) }).length
+  }
+  if (groupBy !== "domain") groups.sort(function(a, b) { return roomCategory(a.title) - roomCategory(b.title) })
+  return groups
+}
+
+function adjustable(e) {
+  if (!e || !e.controllable || e.nativeHkOnly || e.readOnly || e.privileged) return false
+  return (e.domain === "light" && Boolean((e.capabilities || {}).supportsBrightness))
+    || (e.domain === "climate" && typeof (e.state || {}).targetTempC === "number")
+}
+
+function nextTemperature(e, direction) {
+  var caps = e.capabilities || {}
+  var step = Number(caps.tempStep || 0.5)
+  var t = Number(e.state.targetTempC) + direction * step
+  return Math.max(Number(caps.minC || 16), Math.min(Number(caps.maxC || 30), Math.round(t * 10) / 10))
+}
+
+// Use one primary light and climate control. Every other device stays in the grid.
+function deviceSections(list, scenes, favorites) {
+  var lead = [], switches = [], actions = [], status = []
+  for (var domain of ["light", "climate"]) {
+    var candidates = list.filter(function(e) { return adjustable(e) && e.domain === domain })
+    var reachable = candidates.filter(function(e) { return e.reachable })
+    var preferred = reachable.find(function(e) { return favorites.indexOf(e.uid) >= 0 })
+    var ac = reachable.find(function(e) { return e.rawKind === "heater_cooler" })
+    if (reachable.length) lead.push(preferred || ac || reachable[0])
+  }
+  for (var e of list) {
+    if (lead.indexOf(e) >= 0) continue
+    if (!e.controllable || e.nativeHkOnly || e.readOnly) status.push(e)
+    else if (e.domain === "button" || (e.domain === "switch" && e.privileged)) actions.push(e)
+    else switches.push(e)
+  }
+  var quick = scenes.filter(function(s) { return !s.hasPrivilegedTargets && s.executability === "full" }).slice(0, 4)
+  var result = [], offset = 0
+  function add(kind, items, columns, title) {
+    if (items.length === 0) return
+    result.push({kind: kind, items: items, columns: columns, title: title || "", offset: offset})
+    offset += items.length
+  }
+  add("direct", lead, lead.length)
+  // Keep the first row stable across power changes and expose the most
+  // frequently adjusted devices before simple switches.
+  function rank(e) {
+    if (favorites.indexOf(e.uid) >= 0) return 0
+    return ["media_player", "fan", "cover", "light"].includes(e.domain) ? 1 : 2
+  }
+  switches.sort(function(a, b) { return rank(a) - rank(b) })
+  var first = lead.length && quick.length ? 3 : switches.length
+  add("device", switches.slice(0, first), Math.min(3, switches.length))
+  add("action", actions, 2, "actions")
+  if (lead.length) add("scene", quick, 2, "quickActions")
+  add("device", switches.slice(first), 3, "moreDevices")
+  add("status", status, 2, "readings")
+  if (!lead.length && !actions.length) add("scene", quick, 2, "quickActions")
+  return result
+}
+
+function tileGlyph(e) {
+  if (e.domain === "climate") return e.rawKind === "thermostat" ? "\u{F0438}" : "\u{F0717}"
+  if (e.domain === "binary_sensor") {
+    return ({occupancy_sensor:"\u{F0826}", motion_sensor:"\u{F0D91}",
+      leak_sensor:"\u{F058C}", smoke_sensor:"\u{F0392}"})[e.rawKind] || "\u{F012A}"
+  }
+  if (e.domain === "switch") return e.privileged ? "\u{F0499}" : "\u{F097E}"
+  return domainGlyph(e)
 }

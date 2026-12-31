@@ -142,6 +142,56 @@ TestCase {
     compare(roomSections[0].entities.length, 2)
   }
 
+  function test_overview_and_direct_tiles() {
+    ctrl.loadPreviewMock()
+    var groups = Model.roomsFor(ctrl.entities, [], ["demo:living_ceiling"], "room")
+    compare(groups.length, 2)
+    var office = groups.find(g => g.title === "Office")
+    compare(office.active, 2)
+    var parts = Model.deviceSections(office.entities, ctrl.scenes, [])
+    compare(parts[0].kind, "direct")
+    compare(parts[0].items.length, 2)
+    compare(parts[0].items[0].domain, "light")
+    compare(parts[0].items[1].domain, "climate")
+    compare(parts[1].kind, "scene")
+    compare(parts[1].items.length, 1)
+    var ac = office.entities.find(e => e.domain === "climate")
+    compare(Model.nextTemperature(ac, 1), 22.5)
+    compare(Model.nextTemperature(ac, 100), 30)
+    compare(Model.nextTemperature(ac, -100), 16)
+    var second = Object.assign({}, ac, { uid:"second", rawKind:"thermostat" })
+    var best = Model.deviceSections([second, ac], [], [])
+    compare(best[0].items[0].uid, ac.uid)
+    compare(Model.deviceSections([ac, second], [], ["second"])[0].items[0].uid, "second")
+    var onlySensor = {uid:"s",name:"Temperature",domain:"temperature",room:"Study",reachable:true,state:{value:23}}
+    compare(Model.roomsFor([onlySensor], [], [], "room")[0].title, "Study")
+    compare(Model.deviceSections([onlySensor], [], [])[0].kind, "status")
+  }
+
+  function test_settings_result_and_confirm_exact_action() {
+    ctrl.loadPreviewMock()
+    ctrl.bridgeRunning = true
+    ctrl.savePreferences({demoMode: false})
+    compare(ctrl.noticeKey, "")
+    verify(ctrl.settingsTag !== "")
+    ctrl.handleBridgeEvent({protocolVersion:1,generation:1,ev:"result",tag:commands[0].tag,ok:false,error:"invalidConfig"})
+    compare(ctrl.errorCode, "invalidConfig")
+    compare(ctrl.settingsTag, "")
+    compare(ctrl.noticeKey, "")
+    ctrl.savePreferences({demoMode: true})
+    ctrl.handleBridgeEvent({protocolVersion:1,generation:1,ev:"result",tag:commands[1].tag,ok:true})
+    compare(ctrl.noticeKey, "noticeSaved")
+    var lock = ctrl.findEntity("demo:front_door_lock")
+    verify(!ctrl.setEntity(lock.uid, {locked:true}, false))
+    verify(ctrl.confirmPending())
+    compare(commands[2].patch.locked, true)
+    verify(!ctrl.confirmPending())
+    var tv = {uid:"tv",domain:"media_player",rawKind:"television",controllable:true,reachable:true,state:{on:true}}
+    ctrl.entities = [tv]
+    verify(ctrl.toggleEntity("tv",false))
+    compare(commands[3].patch.on, false)
+  }
+
   function test_deferred_ipc_on_demand_and_error_keys_and_bar_pin() {
     compare(Model.errorKeyFor("tlsPinMismatch"), "errorTlsPin")
     compare(Model.errorKeyFor("authError"), "errorAuth")
