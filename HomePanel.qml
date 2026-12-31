@@ -42,7 +42,11 @@ Item {
     return r ? r.readings.filter(item => ctrl.hiddenEntities.indexOf(item.uid) < 0).slice(0, 2) : []
   }
   readonly property var sections: {
-    if (inSettings || tab === "cameras" || expanded) return []
+    if (inSettings || expanded) return []
+    if (tab === "cameras") {
+      var columns = ctrl.cameraMode === "stills" || width < Style.space(350) ? 1 : 2
+      return [{kind: "camera", title: "sectionCameras", columns: columns, offset: 0, items: ctrl.cameras}]
+    }
     if (tab === "rooms" && !searching && !currentRoom)
       return [{ kind: "room", columns: 3, offset: 0, items: groups }]
     if (inRoom && !showAll)
@@ -123,6 +127,8 @@ Item {
       room = item.title
       showAll = false
       resetPosition()
+    } else if (kind === "camera") {
+      ctrl.launchScryptedPip(item.name)
     } else if (kind === "scene") {
       if (item.executability === "native_hk_only") return
       if (item.hasPrivilegedTargets) pendingScene = item.uid
@@ -248,6 +254,7 @@ Item {
         delegate: Button {
           required property string modelData
           Layout.fillWidth: true
+          Layout.preferredWidth: 1
           implicitHeight: Style.space(36)
           horizontalPadding: Style.space(4)
           readonly property bool current: panel.tab === modelData
@@ -379,6 +386,12 @@ Item {
               text: section.part.title ? panel.strings.t(section.part.title) : ""
               font.bold: true
             }
+            HomeLabel {
+              visible: section.part.kind === "camera"
+              text: panel.strings.t(panel.ctrl.cameraMode === "stills" ? "cameraStills" : "cameraScrypted")
+              font.pixelSize: Style.font.bodySmall
+              color: panel.dim
+            }
             Button {
               visible: section.part.kind === "scene"
               text: panel.strings.t("allScenes")
@@ -402,9 +415,10 @@ Item {
                 ctrl: panel.ctrl
                 strings: panel.strings
                 bar: panel.bar
+                panelOpen: panel.panelOpen
                 showRoom: kind === "row" && !panel.inRoom
                 selected: section.part.offset + index === panel.cursor
-                onActivate: panel.activate(kind, entry)
+                onActivate: if (runnable) panel.activate(kind, entry)
                 onDetails: panel.openDetails(entry)
               }
             }
@@ -418,12 +432,6 @@ Item {
         color: panel.dim
         text: panel.strings.t(panel.ctrl.phase === "connecting" ? "tooltipConnecting" : panel.searching ? "emptySearch"
           : panel.tab === "favorites" ? "emptyFavorites" : panel.tab === "scenes" ? "emptyScenes" : "emptySearch")
-      }
-      CameraView {
-        visible: panel.tab === "cameras"
-        ctrl: panel.ctrl
-        strings: panel.strings
-        panelOpen: panel.panelOpen
       }
       SettingsView {
         id: settings

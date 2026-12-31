@@ -25,7 +25,7 @@ QtObject {
       root._sendToBridge(cmd)
     }
     onScryptedPipRequested: function(cameraName) {
-      Quickshell.execDetached(["omarchy-shell", "studio.bulkhead.scrypted", "pip", cameraName])
+      Quickshell.execDetached(["omarchy-shell", "studio.bulkhead.scrypted", "openPip", cameraName])
     }
   }
 

@@ -27,7 +27,7 @@ Built to live cleanly side-by-side with **[Omarchy Scrypted](https://github.com/
 | Browse Rooms | Select a room to adjust brightness and temperature directly. Click a power icon to toggle, the tile body for details, or **All** for the complete list. Right-click a device to star it. Starred lights and thermostats take priority for direct controls. |
 | Edit a connection | Open **Settings** and select the provider. Leave the token blank to keep its saved credential at the same server address. **Add provider** opens a separate form. |
 | Navigate by keyboard | Arrow keys move through tiles. `j` and `k` step between items. `Tab` switches tabs, `Enter` activates, `Space` toggles, `E` expands controls, `F` stars a device, `/` searches, `S` opens Settings, `R` refreshes and `Esc` goes back or closes. |
-| Live alongside Scrypted | Set `[cameras] mode = "scrypted-handoff"` (or choose it in Settings) so Keel room camera entries launch `omarchy-shell studio.bulkhead.scrypted pip "<camera>"`. |
+| Open a camera | Choose **Scrypted** in Settings, then click a tile in **Cameras** or select it with the arrows and press `Enter`. Home sends the camera name to Scrypted's `openPip` command. Selecting the same camera again keeps its window open. |
 
 ![Sample Home room controls](preview.png)
 
