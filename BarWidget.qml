@@ -326,9 +326,11 @@ Panel {
                 text: {
                   var p = root.ctrl.presence
                   if (!p) return ""
-                  var base = p.anyResidentHome
-                    ? strings.tn("residentHomeCount", p.residentsHomeCount).arg(Commons.I18n.formatNumber(p.residentsHomeCount, 0))
-                    : strings.t("presenceAway")
+                  var base = !p.anyResidentHome
+                    ? strings.t("presenceAway")
+                    : (p.residentsHomeCount > 0
+                        ? strings.tn("residentHomeCount", p.residentsHomeCount).arg(Commons.I18n.formatNumber(p.residentsHomeCount, 0))
+                        : strings.t("presenceHome"))
                   return p.guestModeActive ? (base + " · " + strings.t("guestMode")) : base
                 }
                 color: bodyRoot.fg

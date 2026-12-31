@@ -341,10 +341,10 @@ def project_keel_entity(provider_id: str, raw: dict[str, Any]) -> dict[str, Any]
     native_id = str(raw.get("id") or "")
     raw_kind = str(raw.get("kind") or "sensor").lower()
     domain = KEEL_KIND_TO_DOMAIN.get(raw_kind, "sensor")
-    bridged = bool(raw.get("bridged_by_keel", True))
+    native_hk_only = native_id.startswith("hk:")
     controllable = raw.get("controllable")
     if controllable is None:
-        controllable = bridged and domain not in (
+        controllable = (not native_hk_only) and domain not in (
             "temperature",
             "humidity",
             "illuminance",
@@ -369,7 +369,7 @@ def project_keel_entity(provider_id: str, raw: dict[str, Any]) -> dict[str, Any]
         "reachable": bool(raw.get("reachable", True)),
         "controllable": bool(controllable),
         "readOnly": read_only,
-        "nativeHkOnly": (not bridged) or native_id.startswith("hk:"),
+        "nativeHkOnly": native_hk_only,
         "privileged": bool(raw.get("privileged", domain in ("lock", "garage_door", "security_system"))),
         "confirmation": sanitize_text(raw.get("confirmation") or "confirmed", 24),
         "pendingFields": [sanitize_text(f, 32) for f in (raw.get("pending_fields") or []) if f],
@@ -660,10 +660,12 @@ class KeelClient:
         presence = None
         if isinstance(data.get("presence"), dict):
             p = data["presence"]
+            residents_list = p.get("residents_home") if isinstance(p.get("residents_home"), list) else []
+            res_count = int(p["residents_home_count"]) if "residents_home_count" in p and p["residents_home_count"] is not None else len(residents_list)
             presence = {
                 "providerId": self.provider.id,
-                "anyResidentHome": bool(p.get("any_resident_home", False)),
-                "residentsHomeCount": int(p.get("residents_home_count", 0)),
+                "anyResidentHome": bool(p.get("any_resident_home", res_count > 0)),
+                "residentsHomeCount": res_count,
                 "guestsPresent": bool(p.get("guests_present", False)),
                 "guestModeActive": bool(p.get("guest_mode_active", False)),
                 "canToggleGuestMode": True,

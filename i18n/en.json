@@ -25,6 +25,7 @@
     "one": "%1 home",
     "other": "%1 home"
   },
+  "presenceHome": "Home",
   "presenceAway": "Away",
   "guestMode": "Guest",
   "guestModeActive": "Guest mode on",

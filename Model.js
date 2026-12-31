@@ -230,7 +230,7 @@ function filterAndGroupEntities(entities, favorites, hiddenEntities, tab, query,
     var isEnv = ent.domain === "temperature" || ent.domain === "humidity" || ent.domain === "co2"
       || ent.domain === "air_quality" || ent.domain === "illuminance" || ent.domain === "pressure"
     if (tab === "favorites" && !favSet[ent.uid]) continue
-    if (tab === "rooms" && isEnv && !q && !favSet[ent.uid]) continue
+    if (tab === "rooms" && (isEnv || ent.nativeHkOnly) && !q && !favSet[ent.uid]) continue
     if (q) {
       var hay = (String(ent.name || "") + " " + String(ent.room || "") + " " + String(ent.domain || "")).toLowerCase()
       if (hay.indexOf(q) === -1) continue

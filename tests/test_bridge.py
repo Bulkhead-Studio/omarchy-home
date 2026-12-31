@@ -138,10 +138,16 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
         client = KeelClient(good_prov, self.srv.token)
         data = client.fetch_map()
         self.assertEqual(data["homeName"], "Test Home")
-        self.assertEqual(len(data["entities"]), 4)
+        self.assertEqual(len(data["entities"]), 5)
         self.assertEqual(len(data["scenes"]), 1)
         self.assertEqual(len(data["cameras"]), 1)
         self.assertEqual(data["presence"]["residentsHomeCount"], 2)
+        # Non-HAP-bridged Keel entities (expose_to_hk=false) remain controllable (not nativeHkOnly).
+        unbridged = next(e for e in data["entities"] if e["nativeId"] == "unbridged_keel_lamp")
+        self.assertTrue(unbridged["controllable"])
+        self.assertFalse(unbridged["nativeHkOnly"])
+        hk_native = next(e for e in data["entities"] if e["nativeId"].startswith("hk:"))
+        self.assertTrue(hk_native["nativeHkOnly"])
 
         # Verify exact Keel display_api.rs write keys across domains.
         self.assertEqual(
