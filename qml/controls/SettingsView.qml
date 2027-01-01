@@ -150,15 +150,16 @@ Column {
       delegate: Rectangle {
         id: providerCard
         required property var modelData
+        readonly property var connection: view.ctrl.providerStatus[modelData.id]
         readonly property string phase: !modelData.enabled ? "disabled" : view.ctrl.demoMode ? "idle"
-          : view.ctrl.providerStatus[modelData.id]?.phase || "idle"
+          : connection?.phase || "idle"
         width: view.width
-        height: Style.space(64)
+        height: editArea.height + (health.active ? health.height + Style.space(8) : 0)
         radius: Style.cornerRadius || Style.space(3)
         color: Qt.alpha(view.ink, editArea.containsMouse ? 0.09 : 0.05)
         border.color: Qt.alpha(view.ink, 0.15)
         RowLayout {
-          anchors.fill: parent
+          anchors.fill: editArea
           anchors.margins: Style.space(10)
           spacing: Style.space(10)
           HomeLabel { text: "\u{F048B}"; color: view.accent; font.pixelSize: Style.font.display }
@@ -180,7 +181,7 @@ Column {
               Item { Layout.fillWidth: true }
             }
             HomeLabel {
-              text: (providerCard.modelData.kind === "keel" ? "Keel" : "HA") + " · " + Model.sanitizePlainText(providerCard.modelData.url, 100)
+              text: (providerCard.modelData.kind === "keel" ? "Keel" : "Home Assistant") + " · " + providerCard.modelData.id
               Layout.fillWidth: true
               font.pixelSize: Style.font.bodySmall
               color: view.dim
@@ -190,10 +191,24 @@ Column {
         }
         MouseArea {
           id: editArea
-          anchors.fill: parent
+          width: parent.width
+          height: Style.space(64)
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
           onClicked: view.begin(providerCard.modelData.kind, providerCard.modelData)
+        }
+        Loader {
+          id: health
+          active: providerCard.visible && providerCard.phase === "connected"
+            && providerCard.connection?.kind === providerCard.modelData.kind
+            && !!providerCard.connection?.serverStatus?.fetchedAt
+          anchors.top: editArea.bottom
+          anchors.horizontalCenter: parent.horizontalCenter
+          width: parent.width - Style.space(20)
+          sourceComponent: ServerHealth {
+            strings: view.strings
+            snapshot: providerCard.connection?.serverStatus || ({})
+          }
         }
         activeFocusOnTab: true
         Keys.onReturnPressed: view.begin(modelData.kind, modelData)

@@ -114,6 +114,29 @@ TestCase {
     compare(commands[0].patch.locked, false)
   }
 
+  function test_provider_health_clears_across_sessions() {
+    ctrl.panelOpened()
+    const snap = { protocolVersion:1, generation:ctrl.generation, ev:"snapshot",
+      providers:{studio:{kind:"keel", phase:"connected", serverStatus:{pendingHkOps:0}}} }
+    verify(ctrl.handleBridgeEvent(snap))
+    compare(ctrl.providerStatus.studio.serverStatus.pendingHkOps, 0)
+    ctrl.panelClosed()
+    ctrl.stopIfIdle()
+    verify(!ctrl.handleBridgeEvent(snap))
+    compare(Object.keys(ctrl.providerStatus).length, 0)
+    ctrl.panelOpened()
+    verify(!ctrl.handleBridgeEvent(snap))
+    compare(Object.keys(ctrl.providerStatus).length, 0)
+    snap.generation = ctrl.generation
+    verify(ctrl.handleBridgeEvent(snap))
+    verify(ctrl.handleBridgeEvent({protocolVersion:1, generation:ctrl.generation, ev:"config", config:{providers:[]}}))
+    compare(Object.keys(ctrl.providerStatus).length, 0)
+    verify(ctrl.handleBridgeEvent(snap))
+    ctrl.bridgeRunning = false
+    compare(Object.keys(ctrl.providerStatus).length, 0)
+    compare(commands.length, 0)
+  }
+
   function test_scrypted_tab_does_not_require_keel_cameras_and_preview_mock_is_pure() {
     ctrl.loadPreviewMock()
     compare(ctrl.entities.length, 4)

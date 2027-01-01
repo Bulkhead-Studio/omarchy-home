@@ -240,6 +240,18 @@ class BridgeEngine:
             providers_copy = dict(self._provider_phases)
         self.emit({"ev": "phase", "phase": phase, "error": err, "providers": providers_copy}, generation=generation)
 
+    def _fetch_keel_map(self, client: KeelClient, generation: int, stop_ev: threading.Event) -> bool:
+        snap = client.fetch_map()
+        pid = client.provider.id
+        with self._state_lock:
+            if stop_ev.is_set() or generation != self._generation:
+                return False
+            self._composite.update_provider_snapshot(pid, snap)
+            self._provider_phases[pid] = {
+                "phase": "connected", "kind": "keel", "error": "", "serverStatus": snap["serverStatus"],
+            }
+        return True
+
     def _run_keel_worker(self, prov: ProviderConfig, generation: int, stop_ev: threading.Event) -> None:
         token = self.keyring.lookup(prov.id, prov.url, "token") or ""
         backoff = BACKOFF_INITIAL
@@ -257,12 +269,8 @@ class BridgeEngine:
                     if stop_ev.is_set() or generation != self._generation:
                         return
                     self._keel_clients[prov.id] = client
-                snap = client.fetch_map()
-                with self._state_lock:
-                    if stop_ev.is_set() or generation != self._generation:
-                        return
-                    self._composite.update_provider_snapshot(prov.id, snap)
-                    self._provider_phases[prov.id] = {"phase": "connected", "kind": "keel", "error": ""}
+                if not self._fetch_keel_map(client, generation, stop_ev):
+                    return
                 backoff = BACKOFF_INITIAL
                 self._update_phase(generation)
                 self._publish_compiled(generation)
@@ -298,14 +306,12 @@ class BridgeEngine:
                         return
 
                     # Unknown entity, changed topology/presence, or a stream gap.
-                    fresh = client.fetch_map()
-                    with self._state_lock:
-                        if stop_ev.is_set() or generation != self._generation:
-                            return
-                        self._composite.update_provider_snapshot(prov.id, fresh)
-                    self._publish_compiled(generation)
+                    if self._fetch_keel_map(client, generation, stop_ev):
+                        self._publish_compiled(generation)
 
                 cursor = client.stream_events(stop_ev, on_sse, last_event_id=cursor)
+                if not stop_ev.is_set():
+                    raise HomeBridgeError("connectionError", "Keel event stream closed")
             except HomeBridgeError as exc:
                 with self._state_lock:
                     if stop_ev.is_set() or generation != self._generation:

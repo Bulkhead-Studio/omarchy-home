@@ -25,6 +25,8 @@ QtObject {
 
   property var providers: []
   property var providerStatus: ({})
+  // Only topology survives the end of a session.
+  onBridgeRunningChanged: if (!bridgeRunning) providerStatus = ({})
   property var discoveredServers: []
   property var entities: []
   property var scenes: []
@@ -132,7 +134,9 @@ QtObject {
     if (Number(ev.generation) !== generation) return false
 
     var kind = String(ev.ev || "")
+    if (!bridgeRunning && (kind === "phase" || kind === "snapshot")) return false
     if (kind === "config") {
+      providerStatus = ({})
       applyConfigPayload(ev.config)
       return true
     }

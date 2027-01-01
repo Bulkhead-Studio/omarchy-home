@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import stat
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from home_ha import (  # noqa: E402
     refresh_oauth_access_token,
     should_use_local_url,
 )
-from home_keel import KeelClient, apply_keel_sse_entity_event, build_keel_write_patch  # noqa: E402
+from home_keel import KeelClient, apply_keel_sse_entity_event, build_keel_write_patch, project_keel_status  # noqa: E402
 from home_protocol import (  # noqa: E402
     CompositeRegistry,
     HomeBridgeError,
@@ -108,6 +109,31 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertEqual(ctx3.exception.code, "invalidUrl")
 
 
+class TestKeelStatus(unittest.TestCase):
+    def test_legacy_and_partial_maps(self) -> None:
+        legacy = {"hk_truth_synced": False, "hk_last_synced_at": None, "pending_hk_ops": 0}
+        for extra in (None, [], "bad", {"service": "other", "version": "1.2.3"}, {"pending_hk_ops": 9}):
+            status = project_keel_status({**legacy, "server_status": extra})
+            self.assertEqual(status, {"hkTruthSynced": False, "pendingHkOps": 0})
+        partial = {"pending_hk_ops": 3, "hap_bridge_paired": None, "adapter_errors": None}
+        self.assertEqual(project_keel_status({"server_status": partial, "pending_hk_ops": -1}), {"pendingHkOps": 3})
+
+    def test_malformed_or_private_fields_are_omitted(self) -> None:
+        self.assertIsNone(project_keel_status({}))
+        self.assertIsNone(project_keel_status({
+            "hk_truth_synced": 1, "hk_last_synced_at": "2026-02-30T00:00:00Z", "pending_hk_ops": False,
+            "server_status": {
+                "version": "<img src='https://host.example'>", "hap_bridge_paired": "false",
+                "bridged_entity_count": 1.5, "shadow_entity_count": "4", "adapter_errors": -1,
+                "pending_hk_ops": 2**64, "url": "https://host.example", "error": "private",
+            },
+        }))
+        self.assertIsNone(project_keel_status({"hk_last_synced_at": "9999-12-31T23:59:59-11:00"}))
+        for version in ("1.2.3\n", "1.2.3-" + "a" * 100, [], "https://host.example"):
+            status = project_keel_status({"server_status": {"version": version, "adapter_errors": 0}})
+            self.assertEqual(status, {"adapterErrors": 0})
+
+
 class TestKeelPinnedTlsAndSse(unittest.TestCase):
     def setUp(self) -> None:
         self.srv = FakeKeelTlsServer(token="keel-secret-01")
@@ -137,6 +163,7 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
         ).validate()
         client = KeelClient(good_prov, self.srv.token)
         data = client.fetch_map()
+        self.assertIsNone(data["serverStatus"])
         self.assertEqual(data["homeName"], "Test Home")
         self.assertEqual(len(data["entities"]), 5)
         self.assertEqual(len(data["scenes"]), 1)
@@ -232,32 +259,66 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
         self.assertEqual(ent_ev["entity_id"], "desk_lamp")
         self.assertEqual(ent_ev["state"]["brightness"], 90)
 
-        # Verify Last-Event-ID resync_required triggers a fresh map resync in BridgeEngine.
+    def test_status_follows_display_map_and_resync(self) -> None:
+        self.srv.map_fields = {
+            "hk_truth_synced": True, "hk_last_synced_at": "2026-12-31T07:00:00+02:00", "pending_hk_ops": 2,
+            "server_status": {
+                "service": "keel", "version": "0.2.0", "hap_bridge_paired": False,
+                "bridged_entity_count": 12, "shadow_entity_count": 3, "adapter_errors": 1,
+                "url": self.srv.url, "error": "private", "token": self.srv.token,
+            },
+        }
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "home.toml"
             kr = MemoryKeyring()
-            kr.store("keel", self.srv.url, self.srv.token)
+            kr.store("studio", self.srv.url, self.srv.token)
             cfg = default_config()
-            cfg["providers"] = [good_prov]
+            cfg["providers"] = [
+                ProviderConfig(id="studio", kind="keel", url=self.srv.url, tls_pin_sha256=self.srv.pin_sha256).validate()
+            ]
             save_config(cfg, cfg_path)
-            got_resync = threading.Event()
-            snaps = 0
+            events = queue.Queue()
+            private = (self.srv.url, self.srv.token, "private")
 
-            def emit_resync(ev: dict[str, Any]) -> None:
-                nonlocal snaps
-                if ev.get("ev") == "snapshot":
-                    snaps += 1
-                    if snaps >= 2:
-                        got_resync.set()
+            def next_provider(kind: str) -> dict[str, Any]:
+                while True:
+                    ev = events.get(timeout=5.0)
+                    if ev["ev"] == kind:
+                        self.assertFalse(any(value in str(ev) for value in private))
+                        return ev["providers"]["studio"]
 
-            eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=emit_resync)
+            eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=events.put)
             try:
                 eng.handle_command({"op": "start", "generation": 1})
-                time.sleep(0.3)
-                before_fetches = self.srv.map_fetch_count
+                self.assertIsNone(next_provider("phase").get("serverStatus"))
+                connected = next_provider("phase")
+                self.assertEqual(next_provider("snapshot"), connected)
+                status = connected["serverStatus"]
+                self.assertRegex(status["fetchedAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
+                self.assertEqual(status, {
+                    "hkTruthSynced": True, "hkLastSyncedAt": "2026-12-31T05:00:00Z", "pendingHkOps": 2,
+                    "version": "0.2.0", "hapBridgePaired": False, "bridgedEntityCount": 12,
+                    "shadowEntityCount": 3, "adapterErrors": 1, "fetchedAt": status["fetchedAt"],
+                })
+                self.assertTrue(self.srv.sse_ready.wait(3.0))
+                self.srv.map_fields = {"pending_hk_ops": 0}
+                self.srv.push_sse("entity_changed", {"entity_id": "desk_lamp", "state": {"on": True}})
+                self.assertEqual(next_provider("snapshot")["serverStatus"], status)
                 self.srv.push_sse("resync_required", {"reason": "lagged"})
-                self.assertTrue(got_resync.wait(3.0))
-                self.assertGreater(self.srv.map_fetch_count, before_fetches)
+                updated = next_provider("snapshot")["serverStatus"]
+                self.assertEqual(updated, {"pendingHkOps": 0, "fetchedAt": updated["fetchedAt"]})
+                path = "/v1/map?include=capabilities"
+                self.assertEqual(self.srv.get_paths, [path, "/v1/events?topics=entities,presence,map", path])
+
+                # A clean stream EOF must clear health before backoff. The next map returns a private error.
+                self.srv.map_error = {"code": "private", "error": self.srv.url + "/" + self.srv.token}
+                self.srv.sse_queues[0].put(None)
+                for phase in ("error", "connecting", "error"):
+                    provider = next_provider("phase")
+                    self.assertEqual(provider["phase"], phase)
+                    self.assertIsNone(provider.get("serverStatus"))
+                    if phase == "error":
+                        self.assertEqual(provider["error"], "connectionError")
             finally:
                 eng.handle_command({"op": "shutdown"})
 
@@ -367,6 +428,7 @@ class TestHomeAssistantWsOAuthSsidAndStills(unittest.TestCase):
 class TestHybridCompositeAndBridgeEngine(unittest.TestCase):
     def test_hybrid_keel_plus_ha_dedup_promotion_and_routing(self) -> None:
         keel_srv = FakeKeelTlsServer(token="k-tok")
+        keel_srv.map_fields = {"hk_truth_synced": True}
         ha_srv = FakeHomeAssistantServer(token="h-tok")
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -410,6 +472,8 @@ class TestHybridCompositeAndBridgeEngine(unittest.TestCase):
                     self.assertTrue(got_both.wait(5.0), f"events: {events}")
 
                     last_snap = [e for e in events if e.get("ev") == "snapshot"][-1]
+                    self.assertIs(last_snap["providers"]["keel"]["serverStatus"]["hkTruthSynced"], True)
+                    self.assertNotIn("serverStatus", last_snap["providers"]["ha"])
                     by_uid = {e["uid"]: e for e in last_snap["entities"]}
 
                     # Keel native_hk_only entity (hm_uuid 3333...) was promoted to controllable HA entity

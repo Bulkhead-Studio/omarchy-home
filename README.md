@@ -26,10 +26,17 @@ With **[Omarchy Scrypted](https://github.com/Bulkhead-Studio/omarchy-scrypted)**
 | Run hybrid (Keel + HA) | Declare multiple `[[providers]]` in `~/.config/omarchy/home.toml` with `priority`, `include_domains`/`exclude_domains`, and `hm_uuid` deduplication. |
 | Browse Rooms | Select a room to adjust brightness and temperature directly. Click a power icon to toggle, the tile body for details, or **All** for the complete list. Right-click a device to star it. Starred lights and thermostats take priority for direct controls. |
 | Edit a connection | Open **Settings** and select the provider. Leave the token blank to keep its saved credential at the same server address. **Add provider** opens a separate form. |
+| Check server health | In **Settings → Providers**, expand **Server health** under a connected provider. Each snapshot shows when Home fetched it. Select the provider name to edit its connection. |
 | Navigate by keyboard | Arrow keys move through tiles. `j` and `k` step between items. `Tab` switches tabs, `Enter` activates, `Space` toggles, `E` expands controls, `F` stars a device, `/` searches, `S` opens Settings, `R` refreshes and `Esc` goes back or closes. |
 | Open a camera | Choose **Scrypted** in Settings, then click a tile in **Cameras** or select it with the arrows and press `Enter`. Home uses the camera ID, so two cameras can share a name. An open PiP stays open and its tile shows whether it is playing, muted or paused. |
 
 ![Sample Home room controls](preview.png)
+
+### Server health
+
+Home shows only the readings a provider supplies. Keel reports Apple Home sync, the last sync time when available, and pending changes. Newer Keel servers can also report their version, HomeKit bridge pairing, bridged and shadow entity counts, and adapter errors. Home Assistant keeps its own connection indicator and needs no Keel setup.
+
+**As of** marks the last map fetch in local time. Device events alone do not update this timestamp. To request a fresh map, go back to **Rooms** and press `R`. The section disappears when the provider disconnects or has no readings. It uses the existing display connection and adds no polling, credentials, or bar icon.
 
 ## Install
 

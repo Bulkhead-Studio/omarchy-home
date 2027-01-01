@@ -82,7 +82,10 @@ class FakeKeelTlsServer:
         self.allow_lock_write = False
         self.guest_mode_active = False
         self.daemon_started_at = "2026-12-31T05:00:00Z"
-        self.map_fetch_count = 0
+        self.map_fields: dict[str, Any] = {}
+        self.map_error: dict[str, Any] | None = None
+        self.get_paths: list[str] = []
+        self.sse_ready = threading.Event()
         self.entities: dict[str, dict[str, Any]] = {
             "desk_lamp": {
                 "id": "desk_lamp",
@@ -206,14 +209,18 @@ class FakeKeelTlsServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
+                outer.get_paths.append(self.path)
                 if not self._check_auth():
                     return
                 parsed = urlparse(self.path)
                 if parsed.path == "/v1/map":
-                    outer.map_fetch_count += 1
+                    if outer.map_error is not None:
+                        self._send_json(503, outer.map_error)
+                        return
                     self._send_json(
                         200,
                         {
+                            **outer.map_fields,
                             "home_name": "Test Home",
                             "map_revision": 4,
                             "shadow_only": False,
@@ -256,6 +263,7 @@ class FakeKeelTlsServer:
                     q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
                     with outer._lock:
                         outer.sse_queues.append(q)
+                    outer.sse_ready.set()
                     stale = bool(self.headers.get("Last-Event-ID"))
                     hello = json.dumps(
                         {
@@ -271,6 +279,7 @@ class FakeKeelTlsServer:
                         while True:
                             item = q.get(timeout=5.0)
                             if item is None:
+                                self.close_connection = True
                                 break
                             ev_name, payload = item
                             data = json.dumps(payload)

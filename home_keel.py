@@ -15,9 +15,11 @@ import hashlib
 import hmac
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
+from datetime import UTC, datetime
 from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
@@ -337,6 +339,47 @@ def _normalize_keel_state(
     return out
 
 
+def project_keel_status(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Allow only display metrics from the map. Missing and null never mean zero or false."""
+    server = data.get("server_status")
+    if not isinstance(server, dict) or server.get("service", "keel") != "keel":
+        server = {}
+
+    status: dict[str, Any] = {}
+    if isinstance(data.get("hk_truth_synced"), bool):
+        status["hkTruthSynced"] = data["hk_truth_synced"]
+    if isinstance(server.get("hap_bridge_paired"), bool):
+        status["hapBridgePaired"] = server["hap_bridge_paired"]
+
+    # The original map field takes precedence over the optional server summary.
+    for key, value in (
+        ("pendingHkOps", data.get("pending_hk_ops")),
+        ("pendingHkOps", server.get("pending_hk_ops")),
+        ("bridgedEntityCount", server.get("bridged_entity_count")),
+        ("shadowEntityCount", server.get("shadow_entity_count")),
+        ("adapterErrors", server.get("adapter_errors")),
+    ):
+        if type(value) is int and 0 <= value <= 1_000_000_000:
+            status.setdefault(key, value)
+
+    version = server.get("version")
+    if isinstance(version, str) and len(version) <= 32 and re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version
+    ):
+        status["version"] = version
+
+    stamp = data.get("hk_last_synced_at")
+    if isinstance(stamp, str) and re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:[0-5]\d)", stamp, re.ASCII
+    ):
+        try:
+            synced = datetime.fromisoformat(stamp).astimezone(UTC)
+            status["hkLastSyncedAt"] = synced.isoformat(timespec="seconds").replace("+00:00", "Z")
+        except (ValueError, OverflowError):
+            pass
+    return status or None
+
+
 def project_keel_entity(provider_id: str, raw: dict[str, Any]) -> dict[str, Any]:
     native_id = str(raw.get("id") or "")
     raw_kind = str(raw.get("kind") or "sensor").lower()
@@ -575,11 +618,17 @@ class KeelClient:
 
         try:
             data = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise HomeBridgeError("protocolError", "invalid JSON from Keel") from exc
 
         if status == 401:
             raise HomeBridgeError("authError", "Keel rejected display Bearer token")
+        if method == "GET":
+            # Map errors reach provider state. Never forward a server-supplied error code or message.
+            if status != 200:
+                raise HomeBridgeError("privilegedDenied" if status == 403 else "connectionError")
+            if not isinstance(data, dict):
+                raise HomeBridgeError("protocolError", "expected a Keel map")
         if status == 403:
             raise HomeBridgeError("privilegedDenied", data.get("error") or "denied by Keel policy")
         if status == 422 and data.get("code") == "native_hk_only":
@@ -593,6 +642,9 @@ class KeelClient:
 
     def fetch_map(self) -> dict[str, Any]:
         _status, data = self._request_json("GET", "/v1/map?include=capabilities", timeout=MAP_TIMEOUT)
+        status = project_keel_status(data)
+        if status:
+            status["fetchedAt"] = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
         entities = [project_keel_entity(self.provider.id, e) for e in (data.get("entities") or []) if isinstance(e, dict)]
 
         scenes: list[dict[str, Any]] = []
@@ -674,6 +726,7 @@ class KeelClient:
         rooms = [sanitize_text(r, 60) for r in (data.get("rooms") or []) if r]
         return {
             "homeName": sanitize_text(data.get("home_name") or self.provider.name, 80),
+            "serverStatus": status,
             "mapRevision": data.get("map_revision"),
             "shadowOnly": bool(data.get("shadow_only", False)),
             "entities": entities,

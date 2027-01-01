@@ -52,8 +52,8 @@ ShellRoot {
     }
     return null
   }
-  function byText(label) {
-    var result = find(body, item => item.text === label)
+  function byText(label, root = body) {
+    var result = find(root, item => item.text === label)
     if (!result) throw Error("Missing " + label)
     return result
   }
@@ -62,6 +62,11 @@ ShellRoot {
       throw Error("Click failed")
   }
   function check(ok, message) { if (!ok) throw Error(message) }
+  function card(id) {
+    const result = find(body, item => item.modelData?.id === id && item.phase !== undefined)
+    if (!result) throw Error("Missing provider " + id)
+    return result
+  }
   function checkCameraGrid(columns) {
     check(body.cameraItems.length === inventory.length && inventory.length > 0, "missing Scrypted cameras")
     const tiles = inventory.map(cam => find(body, i => i.kind === "camera" && i.entry.nativeId === cam.id))
@@ -194,6 +199,60 @@ ShellRoot {
           break
         case 16:
           check(!find(body, i => i.source?.toString().includes("icon.svg")), "still retained on close")
+          mock.noticeKey = ""
+          mock.providers = [
+            {id:"studio", name:"Studio", kind:"keel", enabled:true, url:"https://studio.example"},
+            {id:"annex", name:"Annex", kind:"keel", enabled:true},
+            {id:"ha", name:"Garden", kind:"home_assistant", enabled:true}
+          ]
+          mock.providerStatus = {
+            studio:{phase:"connected", kind:"keel", serverStatus:{
+              fetchedAt:"2026-12-31T06:00:00Z", version:"0.2.0", hkTruthSynced:true, hkLastSyncedAt:"2026-12-31T05:00:00Z",
+              pendingHkOps:0, hapBridgePaired:false, bridgedEntityCount:12, shadowEntityCount:3, adapterErrors:1
+            }},
+            annex:{phase:"connected", kind:"keel", serverStatus:{
+              fetchedAt:"2026-12-31T06:15:00Z", hkTruthSynced:false, pendingHkOps:7
+            }},
+            ha:{phase:"connected",kind:"home_assistant",usingLocal:true}
+          }
+          body.panelOpen = true
+          body.openSettings()
+          test.last = null
+          break
+        case 17:
+          check(!find(card("ha"), i => i.text === "Server health"), "health without a snapshot")
+          check(!find(body, i => i.text?.includes("studio.example") || i.text === "Version"), "private or expanded by default")
+          click(byText("Server health", card("studio")))
+          break
+        case 18: {
+          const studio = card("studio")
+          for (const label of ["0.2.0", "Synced", "Last sync", "0", "Unpaired", "12", "3", "Adapter errors", "1"]) {
+            const item = byText(label, studio)
+            const pos = item.mapToItem(studio, 0, 0)
+            check(!item.truncated && pos.x >= 0 && pos.x + item.width <= studio.width
+                  && pos.y + item.height <= studio.height, "clipped health metric " + label)
+          }
+          const locale = Qt.locale(Commons.I18n.formatLocale)
+          byText("As of " + new Date("2026-12-31T06:00:00Z").toLocaleString(locale, Locale.ShortFormat), studio)
+          byText(new Date("2026-12-31T05:00:00Z").toLocaleString(locale, Locale.ShortFormat), studio)
+          check(!find(card("annex"), i => i.text === "Synced"), "cross-provider health")
+          click(byText("Server health", studio))
+          break
+        }
+        case 19:
+          click(byText("Server health", card("annex")))
+          break
+        case 20:
+          byText("Not synced", card("annex"))
+          byText("7", card("annex"))
+          check(!find(body, i => ["Version","HomeKit bridge","Last sync","Adapter errors"].includes(i.text)), "unknown metrics")
+          mock.providerStatus = {annex:{kind:"keel", phase:"error", serverStatus:mock.providerStatus.annex.serverStatus},
+                                 ha:mock.providerStatus.ha}
+          break
+        case 21:
+          byText("● Offline", card("annex"))
+          check(!find(body, i => i.text === "Server health" || i.text === "Not synced"), "stale health")
+          check(!last, "health must be read-only")
           console.log("PANEL_OK")
           Qt.quit()
         }
