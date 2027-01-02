@@ -253,6 +253,77 @@ ShellRoot {
           byText("● Offline", card("annex"))
           check(!find(body, i => i.text === "Server health" || i.text === "Not synced"), "stale health")
           check(!last, "health must be read-only")
+          byText("Doorbell & safety alerts")
+          click(byText("Add provider"))
+          break
+        case 22:
+          click(byText("Add Keel"))
+          break
+        case 23: {
+          const urlInput = find(body, i => i.placeholderText === "https://keel.your-tailnet.ts.net")
+          const tokInput = find(body, i => i.password === true && i.placeholderText !== undefined)
+          check(urlInput && tokInput, "missing Keel URL or token field")
+          urlInput.text = "https://192.0.2.10:7421"
+          tokInput.revealed = true
+          tokInput.text = "tok123"
+          click(byText("Save"))
+          byText("TLS SHA-256 pin must be 64 hex characters")
+          check(!last, "LAN IP without TLS pin must not save")
+          urlInput.text = "https://keel.example.ts.net"
+          tokInput.revealed = true
+          tokInput.text = "tok123"
+          break
+        }
+        case 24:
+          byText("Tailscale HTTPS verified automatically — no TLS pin needed.")
+          click(byText("Save"))
+          check(last && last.op === "upsert_provider" && last.provider.url === "https://keel.example.ts.net"
+                && last.provider.tlsPinSha256 === "", "Tailscale Keel URL must save without TLS pin")
+          mock.handleBridgeEvent({protocolVersion:1, generation:mock.generation, ev:"result", tag:last.tag, ok:true})
+          break
+        case 25:
+          click(byText("Back"))
+          test.last = null
+          check(mock.handleBridgeEvent({
+            protocolVersion: 1,
+            generation: mock.generation,
+            ev: "alert",
+            alert: {
+              id: "al-1",
+              kind: "doorbell",
+              uid: "demo:doorbell",
+              title: 'Front <img src="https://evil.invalid/px"> Doorbell',
+              room: "Entryway",
+              message: "doorbell",
+              ts: "2027-01-02T11:38:21Z",
+              isTest: false,
+              snapshotPath: Qt.resolvedUrl("plugin/assets/icon.svg").toString().slice(7),
+              cameraRoom: "Entryway",
+              action: {
+                label: "Unlock Front Door",
+                targetUid: "demo:front_door_lock",
+                patch: { locked: false },
+                sceneUid: "",
+                privileged: true
+              }
+            }
+          }), "alert event accepted")
+          break
+        case 26:
+          byText("Front Doorbell")
+          check(!find(body, i => typeof i.text === "string" && i.text.includes("<img")), "alert markup must be stripped")
+          check(find(body, i => i.source?.toString().includes("icon.svg")), "alert snapshot image rendered")
+          click(byText("Unlock Front Door"))
+          break
+        case 27:
+          check(mock.pendingConfirmUid === "demo:front_door_lock" && !last, "privileged alert action must require confirm")
+          click(byText("Confirm"))
+          check(!mock.pendingConfirmUid && last && last.op === "set_entity"
+                && last.patch.locked === false && last.source === "alert", "confirmed alert action dispatched")
+          click(byText("Dismiss"))
+          break
+        case 28:
+          check(!mock.activeAlert && !find(body, i => i.text === "Front Doorbell"), "alert dismissed")
           console.log("PANEL_OK")
           Qt.quit()
         }

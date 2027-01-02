@@ -168,6 +168,36 @@ class FakeKeelTlsServer:
                 "capabilities": {},
                 "state": {},
             },
+            "front_bell": {
+                "id": "front_bell",
+                "name": "Front Doorbell",
+                "room": "Entryway",
+                "kind": "doorbell",
+                "bridged_by_keel": True,
+                "hm_uuid": "22222222-2222-4222-8222-222222222223",
+                "privileged": False,
+                "reachable": True,
+                "controllable": False,
+                "read_only": True,
+                "confirmation": "confirmed",
+                "capabilities": {},
+                "state": {},
+            },
+            "kitchen_leak": {
+                "id": "kitchen_leak",
+                "name": "Kitchen Sink Leak",
+                "room": "Kitchen",
+                "kind": "leak_sensor",
+                "bridged_by_keel": True,
+                "hm_uuid": "22222222-2222-4222-8222-222222222224",
+                "privileged": False,
+                "reachable": True,
+                "controllable": False,
+                "read_only": True,
+                "confirmation": "confirmed",
+                "capabilities": {},
+                "state": {"detected": False},
+            },
         }
         self._server = _ThreadedHTTPServer(("127.0.0.1", 0), self._make_handler())
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -224,7 +254,7 @@ class FakeKeelTlsServer:
                             "home_name": "Test Home",
                             "map_revision": 4,
                             "shadow_only": False,
-                            "rooms": ["Office", "Entryway", "Patio"],
+                            "rooms": ["Office", "Entryway", "Patio", "Kitchen"],
                             "entities": list(outer.entities.values()),
                             "scene_details": [
                                 {
@@ -424,6 +454,18 @@ class FakeHomeAssistantServer:
         self.token = token
         self.refresh_token = refresh_token
         self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
+        self._ws_lock = threading.Lock()
+        self._ws_clients: list[tuple[socket.socket, int, threading.Lock]] = []
+        self.ws_subscribed = threading.Event()
+        self.areas: list[dict[str, str]] = [
+            {"area_id": "living", "name": "Living Room"},
+            {"area_id": "entryway", "name": "Entryway"},
+        ]
+        self.entity_registry: list[dict[str, str]] = [
+            {"entity_id": "media_player.living_sonos", "area_id": "living"},
+            {"entity_id": "camera.porch", "area_id": "entryway"},
+            {"entity_id": "binary_sensor.front_doorbell", "area_id": "entryway"},
+        ]
         self.states: dict[str, dict[str, Any]] = {
             "light.patio_strip": {
                 "entity_id": "light.patio_strip",
@@ -460,6 +502,37 @@ class FakeHomeAssistantServer:
         self.url = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+
+    def push_state_changed(
+        self,
+        entity_id: str,
+        old_state_dict: dict[str, Any] | None,
+        new_state_dict: dict[str, Any],
+    ) -> None:
+        if isinstance(new_state_dict, dict):
+            self.states[entity_id] = new_state_dict
+        with self._ws_lock:
+            clients = list(self._ws_clients)
+        for sock, sub_id, send_lock in clients:
+            try:
+                with send_lock:
+                    _ws_send_json(
+                        sock,
+                        {
+                            "id": sub_id,
+                            "type": "event",
+                            "event": {
+                                "event_type": "state_changed",
+                                "data": {
+                                    "entity_id": entity_id,
+                                    "old_state": old_state_dict,
+                                    "new_state": new_state_dict,
+                                },
+                            },
+                        },
+                    )
+            except OSError:
+                pass
 
     def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
         outer = self
@@ -529,75 +602,93 @@ class FakeHomeAssistantServer:
                 self.wfile.write(body)
 
             def _handle_ws(self, sock: socket.socket) -> None:
-                _ws_send_json(sock, {"type": "auth_required"})
+                send_lock = threading.Lock()
+
+                def send(obj: dict[str, Any]) -> None:
+                    with send_lock:
+                        _ws_send_json(sock, obj)
+
+                send({"type": "auth_required"})
                 frame = _ws_read_frame(sock)
                 if not frame:
                     return
                 auth_msg = json.loads(frame[1].decode("utf-8"))
                 if auth_msg.get("access_token") != outer.token:
-                    _ws_send_json(sock, {"type": "auth_invalid", "message": "bad token"})
+                    send({"type": "auth_invalid", "message": "bad token"})
                     return
-                _ws_send_json(sock, {"type": "auth_ok"})
+                send({"type": "auth_ok"})
                 sub_id = None
-                while True:
-                    fr = _ws_read_frame(sock)
-                    if not fr or fr[0] == 0x8:
-                        break
-                    if fr[0] != 0x1:
-                        continue
-                    msg = json.loads(fr[1].decode("utf-8"))
-                    mid = msg.get("id")
-                    mtype = msg.get("type")
-                    if mtype == "get_config":
-                        _ws_send_json(sock, {"id": mid, "type": "result", "success": True, "result": {"unit_system": {"temperature": "°C"}}})
-                    elif mtype == "config/area_registry/list":
-                        _ws_send_json(sock, {"id": mid, "type": "result", "success": True, "result": [{"area_id": "living", "name": "Living Room"}]})
-                    elif mtype == "config/device_registry/list":
-                        _ws_send_json(sock, {"id": mid, "type": "result", "success": True, "result": []})
-                    elif mtype == "config/entity_registry/list":
-                        _ws_send_json(
-                            sock,
-                            {
-                                "id": mid,
-                                "type": "result",
-                                "success": True,
-                                "result": [{"entity_id": "media_player.living_sonos", "area_id": "living"}],
-                            },
-                        )
-                    elif mtype == "get_states":
-                        _ws_send_json(sock, {"id": mid, "type": "result", "success": True, "result": list(outer.states.values())})
-                    elif mtype == "subscribe_events":
-                        sub_id = mid
-                        _ws_send_json(sock, {"id": mid, "type": "result", "success": True, "result": None})
-                    elif mtype == "call_service":
-                        dom = msg.get("domain")
-                        svc = msg.get("service")
-                        sdata = msg.get("service_data") or {}
-                        outer.service_calls.append((dom, svc, sdata))
-                        eid = sdata.get("entity_id")
-                        if eid in outer.states:
-                            st = outer.states[eid]
-                            if dom == "light":
-                                st["state"] = "on" if svc == "turn_on" else "off"
-                                if "brightness_pct" in sdata:
-                                    st["attributes"]["brightness"] = int(round(sdata["brightness_pct"] * 2.55))
-                            elif dom == "media_player" and svc == "volume_set":
-                                st["attributes"]["volume_level"] = sdata["volume_level"]
-                            _ws_send_json(sock, {"id": mid, "type": "result", "success": True, "result": {}})
-                            if sub_id is not None:
-                                _ws_send_json(
-                                    sock,
-                                    {
-                                        "id": sub_id,
-                                        "type": "event",
-                                        "event": {"event_type": "state_changed", "data": {"new_state": st}},
-                                    },
-                                )
-                        else:
-                            _ws_send_json(sock, {"id": mid, "type": "result", "success": False, "error": {"message": "not found"}})
+                entry: tuple[socket.socket, int, threading.Lock] | None = None
+                try:
+                    while True:
+                        fr = _ws_read_frame(sock)
+                        if not fr or fr[0] == 0x8:
+                            break
+                        if fr[0] != 0x1:
+                            continue
+                        msg = json.loads(fr[1].decode("utf-8"))
+                        mid = msg.get("id")
+                        mtype = msg.get("type")
+                        if mtype == "get_config":
+                            send({"id": mid, "type": "result", "success": True, "result": {"unit_system": {"temperature": "°C"}}})
+                        elif mtype == "config/area_registry/list":
+                            send({"id": mid, "type": "result", "success": True, "result": list(outer.areas)})
+                        elif mtype == "config/device_registry/list":
+                            send({"id": mid, "type": "result", "success": True, "result": []})
+                        elif mtype == "config/entity_registry/list":
+                            send({"id": mid, "type": "result", "success": True, "result": list(outer.entity_registry)})
+                        elif mtype == "get_states":
+                            send({"id": mid, "type": "result", "success": True, "result": list(outer.states.values())})
+                        elif mtype == "subscribe_events":
+                            sub_id = mid
+                            send({"id": mid, "type": "result", "success": True, "result": None})
+                            with outer._ws_lock:
+                                if entry is not None and entry in outer._ws_clients:
+                                    outer._ws_clients.remove(entry)
+                                entry = (sock, int(sub_id), send_lock)
+                                outer._ws_clients.append(entry)
+                            outer.ws_subscribed.set()
+                        elif mtype == "call_service":
+                            dom = msg.get("domain")
+                            svc = msg.get("service")
+                            sdata = msg.get("service_data") or {}
+                            outer.service_calls.append((dom, svc, sdata))
+                            eid = sdata.get("entity_id")
+                            if eid in outer.states:
+                                st = outer.states[eid]
+                                if dom == "light":
+                                    st["state"] = "on" if svc == "turn_on" else "off"
+                                    if "brightness_pct" in sdata:
+                                        st["attributes"]["brightness"] = int(round(sdata["brightness_pct"] * 2.55))
+                                elif dom == "media_player" and svc == "volume_set":
+                                    st["attributes"]["volume_level"] = sdata["volume_level"]
+                                send({"id": mid, "type": "result", "success": True, "result": {}})
+                                if sub_id is not None:
+                                    send(
+                                        {
+                                            "id": sub_id,
+                                            "type": "event",
+                                            "event": {"event_type": "state_changed", "data": {"new_state": st}},
+                                        }
+                                    )
+                            else:
+                                send({"id": mid, "type": "result", "success": False, "error": {"message": "not found"}})
+                finally:
+                    if entry is not None:
+                        with outer._ws_lock:
+                            if entry in outer._ws_clients:
+                                outer._ws_clients.remove(entry)
 
         return Handler
 
     def close(self) -> None:
+        with self._ws_lock:
+            clients = list(self._ws_clients)
+            self._ws_clients.clear()
+        for sock, _sub_id, _lock in clients:
+            try:
+                sock.close()
+            except OSError:
+                pass
         self._server.shutdown()
         self._server.server_close()

@@ -818,6 +818,24 @@ def build_ha_service_call(native_id: str, raw_kind: str, patch: dict[str, Any]) 
     raise HomeBridgeError("invalidPatch", f"unsupported Home Assistant domain {raw_kind}")
 
 
+HA_ALERT_DEVICE_CLASSES = frozenset({"doorbell", "smoke", "moisture", "gas", "carbon_monoxide", "safety"})
+
+
+def _ha_alert_for_transition(ent: dict[str, Any], prev_state: str, curr_state: str) -> dict[str, str] | None:
+    """Detect live alert-worthy HA transitions (never triggers on initial bootstrap)."""
+    if not prev_state or prev_state in ("unavailable", "unknown") or prev_state == curr_state:
+        return None
+    dom = str(ent.get("domain") or "")
+    if dom == "binary_sensor" and curr_state == "on":
+        dclass = str((ent.get("capabilities") or {}).get("deviceClass") or "").lower()
+        if dclass in HA_ALERT_DEVICE_CLASSES:
+            kind = "doorbell" if dclass == "doorbell" else "safety"
+            return {"kind": kind, "deviceClass": dclass}
+    if dom == "security_system" and curr_state == "triggered":
+        return {"kind": "security", "deviceClass": "security"}
+    return None
+
+
 class HomeAssistantClient:
     """Real-time Home Assistant WebSocket + bounded REST still client."""
 
@@ -834,6 +852,7 @@ class HomeAssistantClient:
         self._refresh_token = refresh_token
         self._ssid_lookup = ssid_lookup
         self._ws: StdlibWebSocket | None = None
+        self._loop_active = False
         self._msg_id = 1
         self._pending: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
         self._lock = threading.Lock()
@@ -993,74 +1012,99 @@ class HomeAssistantClient:
         on_entity_changed: Callable[[dict[str, Any]], None],
         *,
         on_camera_changed: Callable[[dict[str, Any]], None] | None = None,
+        on_alert: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     ) -> None:
         ws = self._ws
         if ws is None:
             return
+        self._loop_active = True
         last_ping = time.monotonic()
-        while not stop_event.is_set():
-            if not ws.has_readable(0.25):
-                if stop_event.is_set():
-                    break
-                if time.monotonic() - last_ping >= 25.0:
-                    try:
-                        ws.send_ping()
-                    except (OSError, HomeBridgeError):
+        try:
+            while not stop_event.is_set():
+                if not ws.has_readable(0.25):
+                    if stop_event.is_set():
                         break
-                    last_ping = time.monotonic()
-                continue
-            try:
-                msg = ws.recv_json(timeout=15.0)
-            except (OSError, EOFError, ValueError, HomeBridgeError):
-                if stop_event.is_set():
+                    if time.monotonic() - last_ping >= 25.0:
+                        try:
+                            ws.send_ping()
+                        except (OSError, HomeBridgeError):
+                            break
+                        last_ping = time.monotonic()
+                    continue
+                try:
+                    msg = ws.recv_json(timeout=15.0)
+                except (OSError, EOFError, ValueError, HomeBridgeError):
+                    if stop_event.is_set():
+                        break
+                    raise
+                if msg is None:
                     break
-                raise
-            if msg is None:
-                break
-            mtype = msg.get("type")
-            if mtype == "result":
-                mid = msg.get("id")
-                with self._lock:
-                    waiter = self._pending.pop(mid, None)
-                if waiter is not None:
-                    ev, box = waiter
-                    box.update(msg)
-                    ev.set()
-            elif mtype == "event":
-                ev_data = (msg.get("event") or {}).get("data") or {}
-                new_state = ev_data.get("new_state")
-                if isinstance(new_state, dict):
-                    eid = str(new_state.get("entity_id") or "")
-                    ent, _sc, cam = project_ha_entity(
-                        self.provider.id,
-                        new_state,
-                        area_name=self._area_by_entity.get(eid, ""),
-                        unit_temp=self._unit_temp,
-                    )
-                    if ent:
-                        on_entity_changed(ent)
-                    elif cam and on_camera_changed is not None:
-                        on_camera_changed(cam)
+                mtype = msg.get("type")
+                if mtype == "result":
+                    mid = msg.get("id")
+                    with self._lock:
+                        waiter = self._pending.pop(mid, None)
+                    if waiter is not None:
+                        ev, box = waiter
+                        box.update(msg)
+                        ev.set()
+                elif mtype == "event":
+                    ev_data = (msg.get("event") or {}).get("data") or {}
+                    new_state = ev_data.get("new_state")
+                    old_state = ev_data.get("old_state")
+                    if isinstance(new_state, dict):
+                        eid = str(new_state.get("entity_id") or "")
+                        ent, _sc, cam = project_ha_entity(
+                            self.provider.id,
+                            new_state,
+                            area_name=self._area_by_entity.get(eid, ""),
+                            unit_temp=self._unit_temp,
+                        )
+                        if ent:
+                            on_entity_changed(ent)
+                            if on_alert is not None:
+                                prev_state = str(old_state.get("state") or "").lower() if isinstance(old_state, dict) else ""
+                                curr_state = str(new_state.get("state") or "").lower()
+                                alert_meta = _ha_alert_for_transition(ent, prev_state, curr_state)
+                                if alert_meta is not None:
+                                    on_alert(ent, alert_meta)
+                        elif cam and on_camera_changed is not None:
+                            on_camera_changed(cam)
+        finally:
+            self._loop_active = False
 
     def call_service(self, domain: str, service: str, service_data: dict[str, Any]) -> None:
         ws = self._ws
         if ws is None:
             raise HomeBridgeError("connectionError", "Home Assistant is not connected")
         mid = self._next_id()
+        req = {
+            "id": mid,
+            "type": "call_service",
+            "domain": domain,
+            "service": service,
+            "service_data": service_data,
+        }
+        if not self._loop_active:
+            ws.send_json(req)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                rem = max(0.1, deadline - time.monotonic())
+                msg = ws.recv_json(timeout=rem)
+                if msg is None:
+                    raise HomeBridgeError("connectionError", "WebSocket closed during service call")
+                if msg.get("id") == mid:
+                    if not msg.get("success", False):
+                        err = msg.get("error") or {}
+                        raise HomeBridgeError("backendError", sanitize_text(err.get("message") or "service call failed", 120))
+                    return
+            raise HomeBridgeError("timeout", "Home Assistant service call timed out")
         ev = threading.Event()
         box: dict[str, Any] = {}
         with self._lock:
             self._pending[mid] = (ev, box)
         try:
-            ws.send_json(
-                {
-                    "id": mid,
-                    "type": "call_service",
-                    "domain": domain,
-                    "service": service,
-                    "service_data": service_data,
-                }
-            )
+            ws.send_json(req)
             if not ev.wait(10.0):
                 raise HomeBridgeError("timeout", "Home Assistant service call timed out")
             if not box.get("success", False):

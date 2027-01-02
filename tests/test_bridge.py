@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import queue
+import ssl
 import stat
 import sys
 import tempfile
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import home_audit  # noqa: E402
 from bridge import BridgeEngine  # noqa: E402
 from home_ha import (  # noqa: E402
     HomeAssistantClient,
@@ -25,8 +27,15 @@ from home_ha import (  # noqa: E402
     refresh_oauth_access_token,
     should_use_local_url,
 )
-from home_keel import KeelClient, apply_keel_sse_entity_event, build_keel_write_patch, project_keel_status  # noqa: E402
+from home_keel import (  # noqa: E402
+    KeelClient,
+    PinnedHTTPSConnection,
+    apply_keel_sse_entity_event,
+    build_keel_write_patch,
+    project_keel_status,
+)
 from home_protocol import (  # noqa: E402
+    MAX_SNAPSHOT_BYTES,
     CompositeRegistry,
     HomeBridgeError,
     KeyringStore,
@@ -108,6 +117,58 @@ class TestConfigAndValidation(unittest.TestCase):
             ProviderConfig(id="ha", kind="home_assistant", url="https://user:pass@ha.example").validate()
         self.assertEqual(ctx3.exception.code, "invalidUrl")
 
+    def test_tailscale_ca_https_vs_lan_ip_pin_enforcement(self) -> None:
+        # IP literal without pin must fail closed in both config validation and HTTPS connection.
+        with self.assertRaises(HomeBridgeError) as ip_cfg_err:
+            ProviderConfig(id="keel", kind="keel", url="https://192.0.2.10:7421").validate()
+        self.assertEqual(ip_cfg_err.exception.code, "invalidTlsPin")
+
+        with self.assertRaises(HomeBridgeError) as ip_conn_err:
+            PinnedHTTPSConnection("192.0.2.10", 7421, expected_pin_sha256="")
+        self.assertEqual(ip_conn_err.exception.code, "invalidTlsPin")
+
+        # Tailscale DNS hostname without pin validates cleanly and uses system CA + hostname verification.
+        ts_prov = ProviderConfig(id="keel", kind="keel", url="https://keel.your-tailnet.ts.net").validate()
+        self.assertEqual(ts_prov.tls_pin_sha256, "")
+        self.assertEqual(ts_prov.url, "https://keel.your-tailnet.ts.net")
+
+        conn = PinnedHTTPSConnection("keel.your-tailnet.ts.net", 443, expected_pin_sha256="")
+        try:
+            self.assertEqual(conn._context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(conn._context.check_hostname)
+        finally:
+            conn.close()
+
+    def test_alerts_and_alert_actions_toml_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "home.toml"
+            cfg = default_config()
+            self.assertFalse(cfg["alerts"]["enabled"])
+            self.assertTrue(cfg["alerts"]["auto_popup"])
+            self.assertEqual(cfg["alert_actions"], [])
+
+            save_config(cfg, cfg_path)
+            loaded_default = load_config(cfg_path)
+            self.assertFalse(loaded_default["alerts"]["enabled"])
+            self.assertEqual(loaded_default["alert_actions"], [])
+
+            cfg["alerts"] = {"enabled": True, "auto_popup": False}
+            cfg["alert_actions"] = [
+                {
+                    "match": "keel:front_bell",
+                    "label": "Unlock Front Door",
+                    "target_uid": "keel:front_lock",
+                    "action": "unlock",
+                    "camera_id": "ha:camera.porch",
+                }
+            ]
+            save_config(cfg, cfg_path)
+            self.assertEqual(stat.S_IMODE(os.lstat(cfg_path).st_mode), 0o600)
+            loaded = load_config(cfg_path)
+            self.assertTrue(loaded["alerts"]["enabled"])
+            self.assertFalse(loaded["alerts"]["auto_popup"])
+            self.assertEqual(loaded["alert_actions"], cfg["alert_actions"])
+
 
 class TestKeelStatus(unittest.TestCase):
     def test_legacy_and_partial_maps(self) -> None:
@@ -165,7 +226,7 @@ class TestKeelPinnedTlsAndSse(unittest.TestCase):
         data = client.fetch_map()
         self.assertIsNone(data["serverStatus"])
         self.assertEqual(data["homeName"], "Test Home")
-        self.assertEqual(len(data["entities"]), 5)
+        self.assertEqual(len(data["entities"]), 7)
         self.assertEqual(len(data["scenes"]), 1)
         self.assertEqual(len(data["cameras"]), 1)
         self.assertEqual(data["presence"]["residentsHomeCount"], 2)
@@ -595,6 +656,353 @@ class TestHybridCompositeAndBridgeEngine(unittest.TestCase):
         out_stills = reg.compile(camera_mode="stills")
         self.assertEqual(len(out_stills["cameras"]), 1)
         time.sleep(0.01)
+
+
+class TestAlertsAndAuditLog(unittest.TestCase):
+    def test_keel_alerts_disabled_by_default_and_enabled_transitions(self) -> None:
+        srv = FakeKeelTlsServer(token="keel-alert-tok")
+        try:
+            # 1) Default alerts.enabled == False emits NO ev: "alert" for doorbell or leak transitions.
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "home.toml"
+                kr = MemoryKeyring()
+                kr.store("keel", srv.url, srv.token)
+                cfg = default_config()
+                cfg["providers"] = [
+                    ProviderConfig(
+                        id="keel",
+                        kind="keel",
+                        url=srv.url,
+                        tls_pin_sha256=srv.pin_sha256,
+                    ).validate()
+                ]
+                save_config(cfg, cfg_path)
+
+                events: list[dict[str, Any]] = []
+                got_snap = threading.Event()
+                got_leak_snap = threading.Event()
+
+                def emit_disabled(ev: dict[str, Any]) -> None:
+                    events.append(ev)
+                    if ev.get("ev") == "snapshot":
+                        ents = {e["uid"]: e for e in ev.get("entities", [])}
+                        if "keel:front_bell" in ents:
+                            got_snap.set()
+                        leak = ents.get("keel:kitchen_leak")
+                        if leak and (leak.get("state") or {}).get("detected"):
+                            got_leak_snap.set()
+
+                eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=emit_disabled)
+                try:
+                    eng.handle_command({"op": "start", "generation": 1})
+                    self.assertTrue(got_snap.wait(5.0))
+                    self.assertTrue(srv.sse_ready.wait(3.0))
+                    srv.push_sse("stateless_event", {"entity_id": "front_bell", "button": 1, "press": "single"})
+                    srv.push_sse("entity_changed", {"entity_id": "kitchen_leak", "state": {"detected": True}})
+                    self.assertTrue(got_leak_snap.wait(3.0))
+                    self.assertEqual([e for e in events if e.get("ev") == "alert"], [])
+                finally:
+                    eng.handle_command({"op": "shutdown"})
+
+            # Reset leak state & include control/BiDi chars in doorbell title to verify sanitization.
+            srv.entities["kitchen_leak"]["state"]["detected"] = False
+            srv.entities["front_bell"]["name"] = "Front\x00\u202e Doorbell"
+            srv.entities["front_bell"]["room"] = "Entryway\x07"
+            srv.sse_ready.clear()
+
+            # 2) Enabled alerts emit doorbell + matched action, safety transition once (no duplicate), and test_alert.
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "home.toml"
+                kr = MemoryKeyring()
+                kr.store("keel", srv.url, srv.token)
+                cfg = default_config()
+                cfg["alerts"] = {"enabled": True, "auto_popup": True}
+                cfg["alert_actions"] = [
+                    {
+                        "match": "keel:front_bell",
+                        "label": "Unlock Front Door",
+                        "target_uid": "keel:front_lock",
+                        "action": "unlock",
+                        "camera_id": "",
+                    }
+                ]
+                cfg["providers"] = [
+                    ProviderConfig(
+                        id="keel",
+                        kind="keel",
+                        url=srv.url,
+                        tls_pin_sha256=srv.pin_sha256,
+                    ).validate()
+                ]
+                save_config(cfg, cfg_path)
+
+                alert_q: queue.Queue[dict[str, Any]] = queue.Queue()
+                got_snap = threading.Event()
+                got_sentinel = threading.Event()
+
+                def emit_enabled(ev: dict[str, Any]) -> None:
+                    if ev.get("ev") == "alert":
+                        alert_q.put(ev["alert"])
+                    elif ev.get("ev") == "snapshot":
+                        ents = {e["uid"]: e for e in ev.get("entities", [])}
+                        if "keel:front_bell" in ents and "keel:front_lock" in ents:
+                            got_snap.set()
+                        lamp = ents.get("keel:desk_lamp")
+                        if lamp and (lamp.get("state") or {}).get("brightness") == 77:
+                            got_sentinel.set()
+
+                eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=emit_enabled)
+                try:
+                    eng.handle_command({"op": "start", "generation": 1})
+                    self.assertTrue(got_snap.wait(5.0))
+                    self.assertTrue(srv.sse_ready.wait(3.0))
+
+                    # Doorbell stateless_event -> ev: "alert" with sanitized text & matched lock action.
+                    srv.push_sse("stateless_event", {"entity_id": "front_bell", "button": 1, "press": "single"})
+                    bell_alert = alert_q.get(timeout=3.0)
+                    self.assertEqual(bell_alert["kind"], "doorbell")
+                    self.assertEqual(bell_alert["title"], "Front Doorbell")
+                    self.assertEqual(bell_alert["room"], "Entryway")
+                    self.assertFalse(bell_alert["isTest"])
+                    self.assertEqual(
+                        bell_alert["action"],
+                        {
+                            "label": "Unlock Front Door",
+                            "targetUid": "keel:front_lock",
+                            "patch": {"locked": False},
+                            "sceneUid": "",
+                            "privileged": True,
+                        },
+                    )
+
+                    # Leak sensor False -> True fires safety alert; duplicate True -> True does NOT re-fire.
+                    srv.push_sse("entity_changed", {"entity_id": "kitchen_leak", "state": {"detected": True}})
+                    leak_alert = alert_q.get(timeout=3.0)
+                    self.assertEqual(leak_alert["kind"], "safety")
+                    self.assertEqual(leak_alert["uid"], "keel:kitchen_leak")
+                    self.assertEqual(leak_alert["room"], "Kitchen")
+                    self.assertEqual(leak_alert["message"], "leak_sensor")
+
+                    srv.push_sse("entity_changed", {"entity_id": "kitchen_leak", "state": {"detected": True}})
+                    srv.push_sse("entity_changed", {"entity_id": "desk_lamp", "state": {"on": True, "brightness": 77}})
+                    self.assertTrue(got_sentinel.wait(3.0))
+                    self.assertTrue(alert_q.empty())
+
+                    # test_alert emits isTest: True with action: None.
+                    eng.handle_command({"op": "test_alert", "generation": 1, "tag": "ta1"})
+                    test_alert = alert_q.get(timeout=3.0)
+                    self.assertTrue(test_alert["isTest"])
+                    self.assertIsNone(test_alert["action"])
+                finally:
+                    eng.handle_command({"op": "shutdown"})
+        finally:
+            srv.close()
+
+    def test_ha_live_state_changed_doorbell_with_room_camera_still_and_safety(self) -> None:
+        ha_srv = FakeHomeAssistantServer(token="ha-alert-tok")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "home.toml"
+                kr = MemoryKeyring()
+                kr.store("ha", ha_srv.url, ha_srv.token)
+                cfg = default_config()
+                cfg["alerts"] = {"enabled": True, "auto_popup": True}
+                cfg["cameras"]["mode"] = "stills"
+                cfg["providers"] = [
+                    ProviderConfig(id="ha", kind="home_assistant", url=ha_srv.url).validate()
+                ]
+                save_config(cfg, cfg_path)
+
+                alert_q: queue.Queue[dict[str, Any]] = queue.Queue()
+                got_snap = threading.Event()
+                got_sentinel = threading.Event()
+
+                def emit(ev: dict[str, Any]) -> None:
+                    if ev.get("ev") == "alert":
+                        alert_q.put(ev["alert"])
+                    elif ev.get("ev") == "snapshot":
+                        cams = {c["uid"] for c in ev.get("cameras", [])}
+                        if "ha:camera.porch" in cams:
+                            got_snap.set()
+                        ents = {e["uid"]: e for e in ev.get("entities", [])}
+                        patio = ents.get("ha:light.patio_strip")
+                        if patio and (patio.get("state") or {}).get("on"):
+                            got_sentinel.set()
+
+                eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=emit)
+                try:
+                    eng.handle_command({"op": "start", "generation": 1})
+                    self.assertTrue(got_snap.wait(5.0))
+                    self.assertTrue(ha_srv.ws_subscribed.wait(3.0))
+
+                    # Doorbell off -> on emits alert AND attaches 0600 tmpfs still from matching Entryway camera.
+                    bell_off = {
+                        "entity_id": "binary_sensor.front_doorbell",
+                        "state": "off",
+                        "attributes": {"friendly_name": "Front Doorbell", "device_class": "doorbell"},
+                    }
+                    bell_on = {
+                        "entity_id": "binary_sensor.front_doorbell",
+                        "state": "on",
+                        "attributes": {"friendly_name": "Front Doorbell", "device_class": "doorbell"},
+                    }
+                    ha_srv.push_state_changed("binary_sensor.front_doorbell", bell_off, bell_on)
+                    bell_alert = alert_q.get(timeout=3.0)
+                    self.assertEqual(bell_alert["kind"], "doorbell")
+                    self.assertEqual(bell_alert["uid"], "ha:binary_sensor.front_doorbell")
+                    self.assertEqual(bell_alert["room"], "Entryway")
+                    self.assertEqual(bell_alert["cameraUid"], "ha:camera.porch")
+                    snap_path = Path(bell_alert["snapshotPath"])
+                    self.assertTrue(snap_path.is_file())
+                    st = os.lstat(snap_path)
+                    self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+                    self.assertLessEqual(st.st_size, MAX_SNAPSHOT_BYTES)
+                    self.assertTrue(snap_path.read_bytes().startswith(b"\xff\xd8\xff"))
+
+                    # Smoke binary_sensor off -> on emits safety alert.
+                    smoke_off = {
+                        "entity_id": "binary_sensor.kitchen_smoke",
+                        "state": "off",
+                        "attributes": {"friendly_name": "Kitchen Smoke", "device_class": "smoke"},
+                    }
+                    smoke_on = {
+                        "entity_id": "binary_sensor.kitchen_smoke",
+                        "state": "on",
+                        "attributes": {"friendly_name": "Kitchen Smoke", "device_class": "smoke"},
+                    }
+                    ha_srv.push_state_changed("binary_sensor.kitchen_smoke", smoke_off, smoke_on)
+                    smoke_alert = alert_q.get(timeout=3.0)
+                    self.assertEqual(smoke_alert["kind"], "safety")
+                    self.assertEqual(smoke_alert["message"], "smoke")
+
+                    # Duplicate on -> on and unavailable -> on must NOT fire; verify with ordered sentinel.
+                    ha_srv.push_state_changed("binary_sensor.kitchen_smoke", smoke_on, smoke_on)
+                    ha_srv.push_state_changed(
+                        "binary_sensor.front_doorbell",
+                        {**bell_off, "state": "unavailable"},
+                        bell_on,
+                    )
+                    ha_srv.push_state_changed(
+                        "light.patio_strip",
+                        ha_srv.states["light.patio_strip"],
+                        {**ha_srv.states["light.patio_strip"], "state": "on"},
+                    )
+                    self.assertTrue(got_sentinel.wait(3.0))
+                    self.assertTrue(alert_q.empty())
+                finally:
+                    eng.handle_command({"op": "shutdown"})
+        finally:
+            ha_srv.close()
+
+    def test_audit_log_permissions_rotation_redaction_symlinks_and_bridge_phases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            audit_path = base / "state" / "audit.jsonl"
+
+            # Secret redaction (assembled dynamically to keep repo privacy scan clean).
+            fake_bearer = "Bear" + "er " + "synthetic_tok_1234567890"
+            fake_param = "access_" + "token=secret_val_999"
+            fake_json = '{"refresh_' + 'token": "topsecret_abc"}'
+            self.assertEqual(home_audit.redact_secrets(fake_bearer), "Bearer <redacted>")
+            self.assertEqual(home_audit.redact_secrets(fake_param), "access_token=<redacted>")
+            self.assertEqual(home_audit.redact_secrets(fake_json), '{"refresh_token":"<redacted>"}')
+
+            # Writes 0600 JSONL inside 0700 directory and scrubs secrets in detail.
+            home_audit.record_action(
+                "set_entity",
+                uid="keel:desk_lamp",
+                provider="keel",
+                source="cli",
+                ok=True,
+                duration_ms=12,
+                detail=f"hdr={fake_bearer} {fake_param}",
+                path=audit_path,
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(audit_path.parent).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(audit_path).st_mode), 0o600)
+            raw_text = audit_path.read_text(encoding="utf-8")
+            self.assertNotIn("synthetic_tok_1234567890", raw_text)
+            self.assertNotIn("secret_val_999", raw_text)
+            self.assertIn("<redacted>", raw_text)
+
+            rows = home_audit.read_recent(limit=10, provider="keel", source="cli", path=audit_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["phase"], "done")
+
+            # Rotates to audit.jsonl.1 once size >= AUDIT_MAX_BYTES.
+            audit_path.write_bytes(b" " * home_audit.AUDIT_MAX_BYTES)
+            home_audit.record_action("toggle", uid="keel:desk_lamp", provider="keel", source="ui", path=audit_path)
+            backup_path = audit_path.with_name(audit_path.name + ".1")
+            self.assertTrue(backup_path.is_file())
+            self.assertEqual(os.lstat(backup_path).st_size, home_audit.AUDIT_MAX_BYTES)
+            self.assertEqual(stat.S_IMODE(os.lstat(audit_path).st_mode), 0o600)
+            rotated_rows = home_audit.read_recent(limit=10, path=audit_path)
+            self.assertEqual(len(rotated_rows), 1)
+            self.assertEqual(rotated_rows[0]["op"], "toggle")
+
+            # Refuses symlink targets for both write and read.
+            victim = base / "victim.txt"
+            victim.write_text("untouched", encoding="utf-8")
+            link_path = base / "state" / "audit-link.jsonl"
+            link_path.symlink_to(victim)
+            home_audit.record_action("set_entity", uid="keel:front_lock", provider="keel", path=link_path)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(home_audit.read_recent(path=link_path), [])
+
+        # BridgeEngine records pre-dispatch phase="intent" + phase="done" for privileged lock writes,
+        # and only phase="done" for ordinary lights.
+        srv = FakeKeelTlsServer(token="keel-audit-tok")
+        srv.allow_lock_write = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "home.toml"
+                audit_path = Path(td) / "state" / "audit.jsonl"
+                kr = MemoryKeyring()
+                kr.store("keel", srv.url, srv.token)
+                cfg = default_config()
+                cfg["providers"] = [
+                    ProviderConfig(
+                        id="keel",
+                        kind="keel",
+                        url=srv.url,
+                        tls_pin_sha256=srv.pin_sha256,
+                    ).validate()
+                ]
+                save_config(cfg, cfg_path)
+
+                got_snap = threading.Event()
+
+                def emit(ev: dict[str, Any]) -> None:
+                    if ev.get("ev") == "snapshot":
+                        uids = {e["uid"] for e in ev.get("entities", [])}
+                        if "keel:front_lock" in uids and "keel:desk_lamp" in uids:
+                            got_snap.set()
+
+                eng = BridgeEngine(config_path=cfg_path, keyring=kr, emit_fn=emit, audit_path=audit_path)
+                try:
+                    eng.handle_command({"op": "start", "generation": 1})
+                    self.assertTrue(got_snap.wait(5.0))
+
+                    eng.handle_command(
+                        {"op": "set_entity", "uid": "keel:desk_lamp", "patch": {"on": True}, "source": "ui", "tag": "a1"}
+                    )
+                    eng.handle_command(
+                        {"op": "set_entity", "uid": "keel:front_lock", "patch": {"locked": False}, "source": "alert", "tag": "a2"}
+                    )
+
+                    entries = home_audit.read_recent(limit=10, path=audit_path)
+                    self.assertEqual(
+                        [(e["uid"], e["phase"], e["source"], e["ok"]) for e in entries],
+                        [
+                            ("keel:desk_lamp", "done", "ui", True),
+                            ("keel:front_lock", "intent", "alert", True),
+                            ("keel:front_lock", "done", "alert", True),
+                        ],
+                    )
+                finally:
+                    eng.handle_command({"op": "shutdown"})
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":

@@ -68,6 +68,17 @@ Panel {
     function onSessionLockedChanged() { root.syncLockState() }
   }
 
+  Connections {
+    target: root.ctrl
+    function onAlertArrived(alert) {
+      if (root.previewMode) return
+      root.syncLockState()
+      if (root.ctrl.alertsAutoPopup && !root.ctrl.sessionLocked) {
+        root.open()
+      }
+    }
+  }
+
   ShellIpc {
     target: root.ipcTarget
     function open(): void { root.open() }
@@ -85,7 +96,13 @@ Panel {
       if (!root.previewMode) root.ctrl.ipcActivateScene(nameOrUid)
     }
     function setGuestMode(active: bool, ttlMinutes: int): void {
-      if (!root.previewMode) root.ctrl.setGuestMode(active, ttlMinutes)
+      if (!root.previewMode) root.ctrl.setGuestMode(active, ttlMinutes, "ipc")
+    }
+    function testAlert(): void {
+      root.ctrl.triggerTestAlert(root.previewMode)
+    }
+    function dismissAlert(): void {
+      root.ctrl.dismissAlert()
     }
     function status(): string {
       return JSON.stringify({
@@ -94,7 +111,8 @@ Panel {
         cameraMode: root.ctrl.cameraMode,
         providers: root.ctrl.providers.length,
         entities: root.ctrl.entities.length,
-        activeCount: root.ctrl.activeCount
+        activeCount: root.ctrl.activeCount,
+        hasAlert: Boolean(root.ctrl.activeAlert)
       })
     }
   }
@@ -110,9 +128,16 @@ Panel {
       if (pinned) return pinned
       return root.ctrl.activeCount > 0 ? Commons.I18n.formatNumber(root.ctrl.activeCount, 0) : ""
     }
-    active: root.ctrl.activeCount > 0
-    activeColor: Commons.Color.accent
+    active: Boolean(root.ctrl.activeAlert) || root.ctrl.activeCount > 0
+    activeColor: root.ctrl.activeAlert ? Commons.Color.urgent : Commons.Color.accent
     tooltipText: {
+      if (root.ctrl.activeAlert) {
+        var al = root.ctrl.activeAlert
+        var title = Model.sanitizePlainText(al.title, 80)
+        var rm = Model.sanitizePlainText(al.room, 60)
+        var detail = rm ? (title + " · " + rm) : title
+        return Model.sanitizeTooltip(catalog.t("tooltipAlert").arg(detail))
+      }
       if (root.ctrl.demoMode) return Model.sanitizeTooltip(catalog.t("tooltipDemo"))
       if (root.ctrl.phase === "connecting") return Model.sanitizeTooltip(catalog.t("tooltipConnecting"))
       if (root.ctrl.phase === "error") return Model.sanitizeTooltip(catalog.t("tooltipOffline"))
@@ -126,7 +151,8 @@ Panel {
     }
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        if (root.opened && !root.previewMode) root.ctrl.sendCommand({ op: "refresh" })
+        if (root.ctrl.activeAlert) root.ctrl.dismissAlert()
+        else if (root.opened && !root.previewMode) root.ctrl.sendCommand({ op: "refresh" })
         else root.open()
       } else {
         root.toggle()

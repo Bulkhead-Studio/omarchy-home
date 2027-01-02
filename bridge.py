@@ -16,14 +16,17 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
+import home_audit
 from home_ha import HomeAssistantClient, oauth_login_loopback
 from home_keel import KeelClient, apply_keel_sse_entity_event, project_keel_entity
 from home_protocol import (
+    PRIVILEGED_DOMAINS,
     PROTOCOL_VERSION,
     CompositeRegistry,
     DemoAdapter,
@@ -38,6 +41,9 @@ from home_protocol import (
     sanitize_text,
     save_config,
 )
+
+KEEL_SAFETY_RAW_KINDS = frozenset({"leak_sensor", "smoke_sensor", "co_sensor"})
+CLI_ACTIONS = frozenset({"inventory", "get", "set", "toggle", "scene", "guest-mode", "doctor", "audit", "connect", "skill", "help", "--help", "-h"})
 
 BACKOFF_INITIAL = 1.5
 BACKOFF_MAX = 30.0
@@ -136,9 +142,11 @@ class BridgeEngine:
         config_path: Path | None = None,
         keyring: KeyringStore | None = None,
         emit_fn: Any = None,
+        audit_path: Path | None = None,
     ) -> None:
         self.config_path = config_path or default_config_path()
         self.keyring = keyring or KeyringStore()
+        self._audit_path = audit_path
         self._emit_fn = emit_fn
         self._emit_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -252,6 +260,119 @@ class BridgeEngine:
             }
         return True
 
+    def _alerts_enabled(self) -> bool:
+        return bool((self._cfg.get("alerts") or {}).get("enabled", False))
+
+    def _build_alert_action(self, entity_uid: str, native_id: str) -> tuple[dict[str, Any] | None, str]:
+        """Resolve an optional configured [[alert_actions]] rule for exact uid or nativeId."""
+        rules = self._cfg.get("alert_actions") or []
+        rule = next(
+            (r for r in rules if r.get("match") in (entity_uid, native_id)),
+            None,
+        )
+        if not rule:
+            return None, ""
+        camera_id = str(rule.get("camera_id") or "")
+        target_uid = str(rule.get("target_uid") or "")
+        action_name = str(rule.get("action") or "").lower()
+        if not target_uid or not action_name:
+            return None, camera_id
+
+        with self._state_lock:
+            target = self._entity_index.get(target_uid)
+            scene = self._scene_index.get(target_uid)
+        if action_name == "scene":
+            if not scene:
+                return None, camera_id
+            label = sanitize_text(rule.get("label") or scene["name"], 60)
+            return {
+                "label": label,
+                "targetUid": "",
+                "patch": {},
+                "sceneUid": scene["uid"],
+                "privileged": bool(scene.get("hasPrivilegedTargets")),
+            }, camera_id
+        if not target or not target.get("controllable") or target.get("nativeHkOnly"):
+            return None, camera_id
+        patch_map: dict[str, dict[str, Any]] = {
+            "unlock": {"locked": False},
+            "lock": {"locked": True},
+            "open": {"action": "open"},
+            "close": {"action": "close"},
+            "on": {"on": True},
+            "off": {"on": False},
+            "trigger": {"trigger": True},
+        }
+        patch = patch_map.get(action_name)
+        if not patch:
+            return None, camera_id
+        label = sanitize_text(rule.get("label") or f"{action_name.title()} {target['name']}", 60)
+        return {
+            "label": label,
+            "targetUid": target["uid"],
+            "patch": patch,
+            "sceneUid": "",
+            "privileged": bool(target.get("privileged") or target.get("domain") in PRIVILEGED_DOMAINS),
+        }, camera_id
+
+    def _emit_alert(
+        self,
+        generation: int,
+        *,
+        kind: str,
+        uid: str,
+        provider_id: str,
+        title: str,
+        room: str,
+        message: str,
+        native_id: str = "",
+        is_test: bool = False,
+    ) -> None:
+        if not is_test and not self._alerts_enabled():
+            return
+        action_obj, camera_id = (None, "") if is_test else self._build_alert_action(uid, native_id)
+        snapshot_path = ""
+        camera_uid = ""
+        cam_mode = (self._cfg.get("cameras") or {}).get("mode", "off")
+        if not is_test and cam_mode == "stills":
+            with self._state_lock:
+                cams = list(self._camera_index.values())
+            matched_cam = None
+            if camera_id:
+                matched_cam = next((c for c in cams if c["uid"] == camera_id or c["nativeId"] == camera_id), None)
+            if matched_cam is None and room:
+                low_room = room.lower()
+                matched_cam = next((c for c in cams if (c.get("room") or "").lower() == low_room), None)
+            if matched_cam and matched_cam.get("cameraSource") == "home_assistant":
+                camera_uid = matched_cam["uid"]
+                cli = self._ha_clients.get(matched_cam["providerId"])
+                pic = matched_cam.get("picturePath") or ""
+                if cli and pic:
+                    try:
+                        snapshot_path = str(cli.fetch_camera_still(matched_cam["nativeId"], pic))
+                    except HomeBridgeError:
+                        snapshot_path = ""
+
+        now_iso = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        alert_id = sanitize_text(f"{uid}:{int(time.time() * 1000)}", 96)
+        payload: dict[str, Any] = {
+            "id": alert_id,
+            "kind": sanitize_text(kind, 24),
+            "uid": sanitize_text(uid, 128),
+            "providerId": sanitize_text(provider_id, 48),
+            "title": sanitize_text(title, 80),
+            "room": sanitize_text(room, 60),
+            "message": sanitize_text(message, 120),
+            "ts": now_iso,
+            "isTest": bool(is_test),
+            "snapshotPath": snapshot_path,
+            "cameraUid": sanitize_text(camera_uid, 128),
+            "cameraRoom": sanitize_text(room, 60),
+            "cameraId": sanitize_text(camera_id, 64),
+            "action": action_obj,
+        }
+        self.emit({"ev": "alert", "alert": payload}, generation=generation)
+
     def _run_keel_worker(self, prov: ProviderConfig, generation: int, stop_ev: threading.Event) -> None:
         token = self.keyring.lookup(prov.id, prov.url, "token") or ""
         backoff = BACKOFF_INITIAL
@@ -286,21 +407,62 @@ class BridgeEngine:
                             last_daemon_started = started
                         if not (payload.get("resync_required") or restarted):
                             return
+                    elif event_name == "stateless_event":
+                        eid = str(payload.get("entity_id") or "")
+                        if not eid:
+                            return
+                        with self._state_lock:
+                            if stop_ev.is_set() or generation != self._generation:
+                                return
+                            existing = self._composite.find_provider_entity(prov.id, eid)
+                        if existing and existing.get("rawKind") == "doorbell":
+                            self._emit_alert(
+                                generation,
+                                kind="doorbell",
+                                uid=existing["uid"],
+                                provider_id=prov.id,
+                                title=existing.get("name") or eid,
+                                room=existing.get("room") or "",
+                                message="doorbell",
+                                native_id=eid,
+                            )
+                        return
                     elif event_name == "entity_changed":
+                        alert_info: tuple[str, dict[str, Any], str] | None = None
                         with self._state_lock:
                             if stop_ev.is_set() or generation != self._generation:
                                 return
                             if isinstance(payload.get("entity"), dict):
+                                raw_eid = str(payload["entity"].get("id") or "")
+                                prev = self._composite.find_provider_entity(prov.id, raw_eid) if raw_eid else None
                                 updated = project_keel_entity(prov.id, payload["entity"])
                             elif payload.get("entity_id"):
-                                existing = self._composite.find_provider_entity(prov.id, str(payload["entity_id"]))
-                                updated = apply_keel_sse_entity_event(existing, payload) if existing else None
+                                prev = self._composite.find_provider_entity(prov.id, str(payload["entity_id"]))
+                                updated = apply_keel_sse_entity_event(prev, payload) if prev else None
                             else:
                                 return
                             if updated:
                                 self._composite.apply_entity_update(prov.id, updated)
+                                if prev is not None and self._alerts_enabled():
+                                    rk = str(updated.get("rawKind") or "")
+                                    if rk in KEEL_SAFETY_RAW_KINDS and not bool((prev.get("state") or {}).get("detected")) and bool((updated.get("state") or {}).get("detected")):
+                                        alert_info = ("safety", updated, rk)
+                                    elif rk == "security_system" and str((prev.get("state") or {}).get("mode") or "") != "triggered" and str((updated.get("state") or {}).get("mode") or "") == "triggered":
+                                        alert_info = ("security", updated, "triggered")
                         if updated:
                             self._publish_compiled(generation)
+                            if alert_info is not None:
+                                a_kind, a_ent, a_msg = alert_info
+                                self._emit_alert(
+                                    generation,
+                                    kind=a_kind,
+                                    uid=a_ent["uid"],
+                                    provider_id=prov.id,
+                                    title=a_ent.get("name") or a_ent["nativeId"],
+                                    room=a_ent.get("room") or "",
+                                    message=a_msg,
+                                    native_id=a_ent["nativeId"],
+                                )
                             return
                     elif event_name not in ("map_updated", "presence_changed", "presence_updated", "resync_required"):
                         return
@@ -370,7 +532,26 @@ class BridgeEngine:
                         self._composite.apply_camera_update(prov.id, cam)
                     self._publish_compiled(generation)
 
-                client.run_event_loop(stop_ev, on_ha_change, on_camera_changed=on_ha_cam_change)
+                def on_ha_alert(ent: dict[str, Any], meta: dict[str, str]) -> None:
+                    if stop_ev.is_set() or generation != self._generation:
+                        return
+                    self._emit_alert(
+                        generation,
+                        kind=meta.get("kind") or "safety",
+                        uid=ent["uid"],
+                        provider_id=prov.id,
+                        title=ent.get("name") or ent["nativeId"],
+                        room=ent.get("room") or "",
+                        message=meta.get("deviceClass") or meta.get("kind") or "alert",
+                        native_id=ent["nativeId"],
+                    )
+
+                client.run_event_loop(
+                    stop_ev,
+                    on_ha_change,
+                    on_camera_changed=on_ha_cam_change,
+                    on_alert=on_ha_alert,
+                )
             except HomeBridgeError as exc:
                 with self._state_lock:
                     if stop_ev.is_set() or generation != self._generation:
@@ -447,20 +628,36 @@ class BridgeEngine:
             elif op == "set_entity":
                 uid = str(cmd.get("uid") or "")
                 patch = cmd.get("patch") if isinstance(cmd.get("patch"), dict) else {}
-                self._do_set_entity(uid, patch)
+                src = str(cmd.get("source") or "ui")
+                self._do_set_entity(uid, patch, source=src)
                 self.emit({"ev": "result", "tag": tag, "ok": True})
             elif op == "trigger_entity":
                 uid = str(cmd.get("uid") or "")
-                self._do_trigger_entity(uid, int(cmd.get("button", 1)), str(cmd.get("press", "single")))
+                src = str(cmd.get("source") or "ui")
+                self._do_trigger_entity(uid, int(cmd.get("button", 1)), str(cmd.get("press", "single")), source=src)
                 self.emit({"ev": "result", "tag": tag, "ok": True})
             elif op == "activate_scene":
                 scene_uid = str(cmd.get("uid") or "")
-                self._do_activate_scene(scene_uid)
+                src = str(cmd.get("source") or "ui")
+                self._do_activate_scene(scene_uid, source=src)
                 self.emit({"ev": "result", "tag": tag, "ok": True})
             elif op == "set_guest_mode":
                 active = bool(cmd.get("active", False))
                 ttl = cmd.get("ttlMinutes")
-                self._do_set_guest_mode(active, int(ttl) if ttl is not None else None)
+                src = str(cmd.get("source") or "ui")
+                self._do_set_guest_mode(active, int(ttl) if ttl is not None else None, source=src)
+                self.emit({"ev": "result", "tag": tag, "ok": True})
+            elif op == "test_alert":
+                self._emit_alert(
+                    self._generation,
+                    kind="doorbell",
+                    uid="system:test_alert",
+                    provider_id="system",
+                    title="Front Doorbell",
+                    room="Entryway",
+                    message="test",
+                    is_test=True,
+                )
                 self.emit({"ev": "result", "tag": tag, "ok": True})
             elif op == "fetch_stills":
                 self._do_fetch_stills()
@@ -486,60 +683,83 @@ class BridgeEngine:
             self.emit({"ev": "result", "tag": tag, "ok": False, "error": exc.code, "detail": exc.detail})
         return True
 
-    def _do_set_entity(self, uid: str, patch: dict[str, Any]) -> None:
+    def _do_set_entity(self, uid: str, patch: dict[str, Any], *, source: str = "ui") -> None:
+        t0 = time.monotonic()
         with self._state_lock:
             ent = self._entity_index.get(uid)
             demo = bool(self._cfg.get("demo_mode"))
         if not ent:
+            home_audit.record_action("set_entity", uid=uid, source=source, ok=False, error_code="unknownEntity", path=self._audit_path)
             raise HomeBridgeError("unknownEntity", f"unknown entity: {uid}")
-        if demo:
-            self._demo.set_entity(uid, patch)
-            self._publish_compiled(self._generation)
-            return
-        if ent.get("nativeHkOnly"):
-            raise HomeBridgeError("nativeHkOnly", "entity is controlled by Apple Home only")
         pid = ent["providerId"]
-        if ent["providerKind"] == "keel":
-            cli = self._keel_clients.get(pid)
-            if not cli:
-                raise HomeBridgeError("connectionError", "Keel provider not connected")
-            updated = cli.set_entity(
-                ent["nativeId"],
-                ent["rawKind"],
-                patch,
-                capabilities=ent.get("capabilities"),
-            )
-            if updated:
-                with self._state_lock:
-                    self._composite.apply_entity_update(pid, updated)
+        is_priv = bool(ent.get("privileged") or ent.get("domain") in PRIVILEGED_DOMAINS)
+        if is_priv:
+            home_audit.record_intent("set_entity", uid=uid, provider=pid, source=source, path=self._audit_path)
+        try:
+            if demo:
+                self._demo.set_entity(uid, patch)
                 self._publish_compiled(self._generation)
-        else:
-            cli = self._ha_clients.get(pid)
-            if not cli:
-                raise HomeBridgeError("connectionError", "Home Assistant provider not connected")
-            cli.set_entity(ent["nativeId"], ent["rawKind"], patch)
+            elif ent.get("nativeHkOnly"):
+                raise HomeBridgeError("nativeHkOnly", "entity is controlled by Apple Home only")
+            elif ent["providerKind"] == "keel":
+                cli = self._keel_clients.get(pid)
+                if not cli:
+                    raise HomeBridgeError("connectionError", "Keel provider not connected")
+                updated = cli.set_entity(
+                    ent["nativeId"],
+                    ent["rawKind"],
+                    patch,
+                    capabilities=ent.get("capabilities"),
+                )
+                if updated:
+                    with self._state_lock:
+                        self._composite.apply_entity_update(pid, updated)
+                    self._publish_compiled(self._generation)
+            else:
+                cli = self._ha_clients.get(pid)
+                if not cli:
+                    raise HomeBridgeError("connectionError", "Home Assistant provider not connected")
+                cli.set_entity(ent["nativeId"], ent["rawKind"], patch)
+        except HomeBridgeError as exc:
+            dur = int((time.monotonic() - t0) * 1000)
+            home_audit.record_action("set_entity", uid=uid, provider=pid, source=source, ok=False, error_code=exc.code, duration_ms=dur, path=self._audit_path)
+            raise
+        dur = int((time.monotonic() - t0) * 1000)
+        home_audit.record_action("set_entity", uid=uid, provider=pid, source=source, ok=True, duration_ms=dur, path=self._audit_path)
 
-    def _do_trigger_entity(self, uid: str, button: int, press: str) -> None:
+    def _do_trigger_entity(self, uid: str, button: int, press: str, *, source: str = "ui") -> None:
+        t0 = time.monotonic()
         with self._state_lock:
             ent = self._entity_index.get(uid)
             demo = bool(self._cfg.get("demo_mode"))
         if not ent:
+            home_audit.record_action("trigger_entity", uid=uid, source=source, ok=False, error_code="unknownEntity", path=self._audit_path)
             raise HomeBridgeError("unknownEntity", f"unknown entity: {uid}")
-        if demo:
-            return
         pid = ent["providerId"]
-        if ent["providerKind"] == "keel":
-            cli = self._keel_clients.get(pid)
-            if not cli:
-                raise HomeBridgeError("connectionError", "Keel provider not connected")
-            cli.trigger_entity(ent["nativeId"], button=button, press=press)
-        else:
-            cli = self._ha_clients.get(pid)
-            if not cli:
-                raise HomeBridgeError("connectionError", "Home Assistant provider not connected")
-            cli.set_entity(ent["nativeId"], ent["rawKind"], {})
+        if ent.get("privileged") or ent.get("domain") in PRIVILEGED_DOMAINS:
+            home_audit.record_intent("trigger_entity", uid=uid, provider=pid, source=source, path=self._audit_path)
+        try:
+            if demo:
+                pass
+            elif ent["providerKind"] == "keel":
+                cli = self._keel_clients.get(pid)
+                if not cli:
+                    raise HomeBridgeError("connectionError", "Keel provider not connected")
+                cli.trigger_entity(ent["nativeId"], button=button, press=press)
+            else:
+                cli = self._ha_clients.get(pid)
+                if not cli:
+                    raise HomeBridgeError("connectionError", "Home Assistant provider not connected")
+                cli.set_entity(ent["nativeId"], ent["rawKind"], {})
+        except HomeBridgeError as exc:
+            dur = int((time.monotonic() - t0) * 1000)
+            home_audit.record_action("trigger_entity", uid=uid, provider=pid, source=source, ok=False, error_code=exc.code, duration_ms=dur, path=self._audit_path)
+            raise
+        dur = int((time.monotonic() - t0) * 1000)
+        home_audit.record_action("trigger_entity", uid=uid, provider=pid, source=source, ok=True, duration_ms=dur, path=self._audit_path)
 
-    def _do_activate_scene(self, scene_uid: str) -> None:
+    def _do_activate_scene(self, scene_uid: str, *, source: str = "ui") -> None:
+        t0 = time.monotonic()
         with self._state_lock:
             sc = self._scene_index.get(scene_uid)
             if not sc:
@@ -548,27 +768,44 @@ class BridgeEngine:
                 sc = next((s for s in self._scene_index.values() if s["name"].lower() == low), None)
             demo = bool(self._cfg.get("demo_mode"))
         if not sc:
+            home_audit.record_action("activate_scene", uid=scene_uid, source=source, ok=False, error_code="unknownScene", path=self._audit_path)
             raise HomeBridgeError("unknownScene", f"unknown scene: {scene_uid}")
-        if demo:
-            self._demo.activate_scene(sc["uid"])
-            self._publish_compiled(self._generation)
-            return
         pid = sc["providerId"]
-        if pid in self._keel_clients:
-            self._keel_clients[pid].activate_scene(sc["hmUuid"] or sc["nativeId"])
-        elif pid in self._ha_clients:
-            self._ha_clients[pid].activate_scene(sc["nativeId"])
-        else:
-            raise HomeBridgeError("connectionError", "scene provider not connected")
+        if sc.get("hasPrivilegedTargets"):
+            home_audit.record_intent("activate_scene", uid=sc["uid"], provider=pid, source=source, path=self._audit_path)
+        try:
+            if demo:
+                self._demo.activate_scene(sc["uid"])
+                self._publish_compiled(self._generation)
+            elif pid in self._keel_clients:
+                self._keel_clients[pid].activate_scene(sc["hmUuid"] or sc["nativeId"])
+            elif pid in self._ha_clients:
+                self._ha_clients[pid].activate_scene(sc["nativeId"])
+            else:
+                raise HomeBridgeError("connectionError", "scene provider not connected")
+        except HomeBridgeError as exc:
+            dur = int((time.monotonic() - t0) * 1000)
+            home_audit.record_action("activate_scene", uid=sc["uid"], provider=pid, source=source, ok=False, error_code=exc.code, duration_ms=dur, path=self._audit_path)
+            raise
+        dur = int((time.monotonic() - t0) * 1000)
+        home_audit.record_action("activate_scene", uid=sc["uid"], provider=pid, source=source, ok=True, duration_ms=dur, path=self._audit_path)
 
-    def _do_set_guest_mode(self, active: bool, ttl_minutes: int | None) -> None:
+    def _do_set_guest_mode(self, active: bool, ttl_minutes: int | None, *, source: str = "ui") -> None:
+        t0 = time.monotonic()
         if self._cfg.get("demo_mode"):
             self._demo.set_guest_mode(active)
             self._publish_compiled(self._generation)
+            home_audit.record_action("set_guest_mode", provider="demo", source=source, ok=True, duration_ms=int((time.monotonic() - t0) * 1000), path=self._audit_path)
             return
-        for cli in self._keel_clients.values():
-            cli.set_guest_mode(active, ttl_minutes=ttl_minutes)
+        for pid, cli in self._keel_clients.items():
+            try:
+                cli.set_guest_mode(active, ttl_minutes=ttl_minutes)
+            except HomeBridgeError as exc:
+                home_audit.record_action("set_guest_mode", provider=pid, source=source, ok=False, error_code=exc.code, duration_ms=int((time.monotonic() - t0) * 1000), path=self._audit_path)
+                raise
+            home_audit.record_action("set_guest_mode", provider=pid, source=source, ok=True, duration_ms=int((time.monotonic() - t0) * 1000), path=self._audit_path)
             return
+        home_audit.record_action("set_guest_mode", source=source, ok=False, error_code="unsupported", path=self._audit_path)
         raise HomeBridgeError("unsupported", "guest mode requires a connected Keel provider")
 
     def _do_fetch_stills(self) -> None:
@@ -618,6 +855,11 @@ class BridgeEngine:
                     clear_runtime_stills()
             if "refreshSeconds" in patch["cameras"]:
                 cfg["cameras"]["refresh_seconds"] = max(2, min(60, int(patch["cameras"]["refreshSeconds"])))
+        if "alerts" in patch and isinstance(patch["alerts"], dict):
+            if "enabled" in patch["alerts"]:
+                cfg["alerts"]["enabled"] = bool(patch["alerts"]["enabled"])
+            if "autoPopup" in patch["alerts"]:
+                cfg["alerts"]["auto_popup"] = bool(patch["alerts"]["autoPopup"])
         save_config(cfg, self.config_path)
         if reconnect:
             self.start_session()
@@ -746,6 +988,11 @@ def main(argv: list[str]) -> int:
             t.join(timeout=1.5)
         clear_runtime_stills()
         return 0
+
+    if action in CLI_ACTIONS:
+        import home_cli
+
+        return home_cli.main(argv[1:])
 
     print(json.dumps({"ok": False, "error": f"unknown action: {action}"}), file=sys.stderr)
     return 2

@@ -32,15 +32,31 @@ Item {
   readonly property bool useScrypted: ctrl.cameraMode === "scrypted-handoff" && !preview && !ctrl.demoMode
   ScryptedFeed {
     id: feed
-    active: panel.useScrypted && panel.panelOpen && panel.tab === "cameras" && !panel.ctrl.sessionLocked
+    active: panel.useScrypted && panel.panelOpen && !panel.ctrl.sessionLocked
+      && (panel.tab === "cameras" || (!!panel.ctrl.activeAlert && !panel.inSettings))
   }
   readonly property var cameraItems: useScrypted ? feed.cameras : ctrl.cameras
+  readonly property string alertScryptedCameraId: {
+    var al = panel.ctrl.activeAlert
+    if (!al || !feed.active || !feed.cameras.length) return ""
+    if (al.cameraId) {
+      var exact = feed.cameras.find(c => c.reachable && c.nativeId === al.cameraId)
+      if (exact) return exact.nativeId
+    }
+    var targetRoom = String(al.cameraRoom || al.room || "").trim().toLowerCase()
+    if (targetRoom) {
+      var byRoom = feed.cameras.find(c => c.reachable && String(c.room || "").trim().toLowerCase() === targetRoom)
+      if (byRoom) return byRoom.nativeId
+    }
+    return ""
+  }
   readonly property var groups: Model.roomsFor(ctrl.entities, ctrl.favorites, ctrl.hiddenEntities, ctrl.groupBy)
   readonly property var currentRoom: room ? groups.find(g => g.title === room) || null : null
   readonly property bool inRoom: tab === "rooms" && !!currentRoom && !searching
   readonly property var expanded: expandedUid ? ctrl.findEntity(expandedUid) : null
   readonly property var pending: ctrl.pendingConfirmUid ? ctrl.findEntity(ctrl.pendingConfirmUid) : null
   property string pendingScene: ""
+  property string pendingSceneSource: "ui"
   readonly property var confirmScene: pendingScene ? ctrl.scenes.find(s => s.uid === pendingScene) : null
   readonly property var readings: {
     if (!inRoom || ctrl.groupBy === "domain") return []
@@ -79,6 +95,7 @@ Item {
     scroll.contentY = 0
     ctrl.pendingConfirmUid = ""
     pendingScene = ""
+    pendingSceneSource = "ui"
   }
   function resetOnClose() {
     settings.clearSecrets()
@@ -102,8 +119,9 @@ Item {
     forceActiveFocus()
   }
   function back() {
-    if (pendingScene) pendingScene = ""
+    if (pendingScene) { pendingScene = ""; pendingSceneSource = "ui" }
     else if (ctrl.pendingConfirmUid) ctrl.pendingConfirmUid = ""
+    else if (ctrl.activeAlert && !inSettings) ctrl.dismissAlert()
     else if (inSettings && settings.editing) settings.cancelEdit()
     else if (inSettings && ctrl.configured) { settings.clearSecrets(); settingsOpen = false }
     else if (expandedUid) expandedUid = ""
@@ -294,6 +312,43 @@ Item {
         : panel.ctrl.noticeKey ? (panel.ctrl.noticeArg ? panel.strings.t(panel.ctrl.noticeKey).arg(panel.ctrl.noticeArg)
           : panel.strings.t(panel.ctrl.noticeKey)) : ""
     }
+    Item {
+      width: parent.width
+      height: Style.space(6)
+      visible: alertBanner.visible
+    }
+    AlertBanner {
+      id: alertBanner
+      width: parent.width
+      visible: Boolean(panel.ctrl.activeAlert) && !panel.inSettings
+      ctrl: panel.ctrl
+      strings: panel.strings
+      alert: panel.ctrl.activeAlert
+      panelOpen: panel.panelOpen
+      scryptedCameraId: panel.alertScryptedCameraId
+      onRunAction: {
+        var al = panel.ctrl.activeAlert
+        if (!al || al.isTest || !al.action) return
+        if (al.action.sceneUid) {
+          var sc = panel.ctrl.scenes.find(s => s.uid === al.action.sceneUid)
+          var isPrivScene = Boolean(al.action.privileged || (sc && sc.hasPrivilegedTargets))
+          if (isPrivScene) {
+            if (panel.ctrl.sessionLocked) {
+              panel.ctrl.errorCode = "errorSessionLocked"
+              return
+            }
+            panel.pendingSceneSource = "alert"
+            panel.pendingScene = al.action.sceneUid
+            return
+          }
+        }
+        panel.ctrl.runAlertAction(al)
+      }
+      onOpenPip: cameraId => {
+        if (!feed.openPip(cameraId)) panel.ctrl.noticeKey = "scryptedError"
+      }
+      onDismiss: panel.ctrl.dismissAlert()
+    }
     RowLayout {
       width: parent.width
       visible: Boolean(panel.pending || panel.confirmScene)
@@ -305,15 +360,16 @@ Item {
         color: Commons.Color.warning
         font.bold: true
       }
-      Button { text: panel.strings.t("btnCancel"); onClicked: { panel.ctrl.pendingConfirmUid = ""; panel.pendingScene = "" } }
+      Button { text: panel.strings.t("btnCancel"); onClicked: { panel.ctrl.pendingConfirmUid = ""; panel.pendingScene = ""; panel.pendingSceneSource = "ui" } }
       Button {
         text: panel.strings.t("btnConfirmActuate")
         foreground: Commons.Color.warning
         enabled: !panel.ctrl.sessionLocked
         onClicked: {
           if (panel.confirmScene) {
-            panel.ctrl.activateScene(panel.pendingScene)
+            panel.ctrl.activateScene(panel.pendingScene, panel.pendingSceneSource)
             panel.pendingScene = ""
+            panel.pendingSceneSource = "ui"
           } else panel.ctrl.confirmPending()
         }
       }
@@ -457,6 +513,7 @@ Item {
         ctrl: panel.ctrl
         strings: panel.strings
         bar: panel.bar
+        preview: panel.preview
         onEditingChanged: panel.resetPosition()
         onReveal: field => {
           var y = field.mapToItem(content, 0, 0).y

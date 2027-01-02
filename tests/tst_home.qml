@@ -273,4 +273,236 @@ TestCase {
     var pinned = Model.barPinnedLabel(mock.snapshot.entities, ["demo:office_desk_lamp"], fakeStrings)
     compare(pinned, "78%")
   }
+
+  function test_tailscale_and_keel_tls_pin_policy() {
+    verify(Model.isIpLiteral("https://192.0.2.10:7421"))
+    verify(Model.isIpLiteral("https://[fd7a:115c::1]:7421"))
+    verify(Model.isIpLiteral("http://127.0.0.1:7420"))
+    verify(!Model.isIpLiteral("https://keel.example.ts.net"))
+    verify(!Model.isIpLiteral("https://keel.example.com:7421"))
+    verify(!Model.isIpLiteral(""))
+
+    verify(Model.isTailscaleHost("https://keel.example.ts.net"))
+    verify(Model.isTailscaleHost("https://keel.example.ts.net:7421/"))
+    verify(!Model.isTailscaleHost("https://192.0.2.10:7421"))
+    verify(!Model.isTailscaleHost("https://not-ts.net"))
+    verify(!Model.isTailscaleHost("https://.ts.net"))
+
+    // Tailscale & CA DNS hostnames do not require a 64-hex pin; LAN IPs still do; loopback HTTP does not.
+    compare(Model.keelRequiresTlsPin("https://keel.example.ts.net"), false)
+    compare(Model.keelRequiresTlsPin("https://keel.example.com"), false)
+    compare(Model.keelRequiresTlsPin("https://192.0.2.10:7421"), true)
+    compare(Model.keelRequiresTlsPin("https://[fd7a:115c::1]:7421"), true)
+    compare(Model.keelRequiresTlsPin("http://127.0.0.1:7420"), false)
+  }
+
+  function test_sanitize_alert_neutralizes_markup_and_path_traversal() {
+    compare(Model.alertGlyph("doorbell"), "\u{F009A}")
+    compare(Model.alertGlyph("safety"), "\u{F0026}")
+    compare(Model.alertGlyph("security"), "\u{F068A}")
+
+    var clean = Model.sanitizeAlert({
+      id: "al-1",
+      kind: "doorbell",
+      uid: "keel:doorbell_1",
+      title: 'Front <img src="https://evil.invalid/px"> <b>Doorbell</b>\u202e',
+      room: "<b>Entryway</b>",
+      message: "<script>alert(1)</script>ring",
+      ts: "2027-01-02T11:38:21Z",
+      isTest: false,
+      snapshotPath: "/run/user/1000/omarchy-home/../../etc/shadow.jpg",
+      cameraId: "../escape",
+      action: {
+        label: 'Unlock <img src="x"> Door',
+        targetUid: "keel:front_lock",
+        patch: { locked: false },
+        sceneUid: "",
+        privileged: true
+      }
+    })
+    verify(clean !== null)
+    compare(clean.title.indexOf("<"), -1)
+    compare(clean.title.indexOf("img"), -1)
+    compare(clean.title, "Front Doorbell")
+    compare(clean.room, "Entryway")
+    compare(clean.message, "alert(1) ring")
+    compare(clean.snapshotPath, "")
+    compare(clean.cameraId, "")
+    compare(clean.action.label, "Unlock Door")
+    compare(clean.action.privileged, true)
+
+    // Reject URLs, non-image paths, and relative traversal; allow clean runtime image path.
+    compare(Model.sanitizeAlert({ id: "2", title: "X", snapshotPath: "https://evil.invalid/px.jpg" }).snapshotPath, "")
+    compare(Model.sanitizeAlert({ id: "3", title: "X", snapshotPath: "/etc/passwd" }).snapshotPath, "")
+    compare(Model.sanitizeAlert({ id: "4", title: "X", snapshotPath: "../a.png" }).snapshotPath, "")
+    var okSnap = Model.sanitizeAlert({
+      id: "5",
+      title: "Leak",
+      kind: "safety",
+      snapshotPath: "/run/user/1000/omarchy-home/still-1234.jpg",
+      cameraId: "cam:1"
+    })
+    compare(okSnap.snapshotPath, "/run/user/1000/omarchy-home/still-1234.jpg")
+    compare(okSnap.cameraId, "cam:1")
+    compare(Model.sanitizeAlert({}), null)
+  }
+
+  function test_alerts_persistent_bridge_and_zero_idle_default() {
+    // Default mode remains strictly zero-idle.
+    compare(ctrl.alertsEnabled, false)
+    compare(ctrl.alertsAutoPopup, true)
+    compare(ctrl.needsPersistentBridge, false)
+    compare(ctrl.bridgeRunning, false)
+
+    ctrl.applyConfigPayload({
+      connectionMode: "on-demand",
+      demoMode: true,
+      providers: [],
+      favorites: [],
+      hiddenEntities: [],
+      barPinnedEntities: [],
+      cameras: { mode: "off", refreshSeconds: 5 },
+      alerts: { enabled: false, autoPopup: true }
+    })
+    compare(ctrl.alertsEnabled, false)
+    compare(ctrl.needsPersistentBridge, false)
+    compare(ctrl.bridgeRunning, false)
+
+    // Opting into alerts enables persistent bridge so live events can arrive while panel is closed.
+    ctrl.applyConfigPayload({
+      connectionMode: "on-demand",
+      demoMode: true,
+      providers: [],
+      favorites: [],
+      hiddenEntities: [],
+      barPinnedEntities: [],
+      cameras: { mode: "off", refreshSeconds: 5 },
+      alerts: { enabled: true, autoPopup: false }
+    })
+    compare(ctrl.alertsEnabled, true)
+    compare(ctrl.alertsAutoPopup, false)
+    compare(ctrl.needsPersistentBridge, true)
+    compare(ctrl.bridgeRunning, true)
+    ctrl.stopIfIdle()
+    compare(ctrl.bridgeRunning, true)
+
+    // Turning alerts back off restores zero-idle shutdown.
+    ctrl.applyConfigPayload({
+      connectionMode: "on-demand",
+      demoMode: true,
+      providers: [],
+      favorites: [],
+      hiddenEntities: [],
+      barPinnedEntities: [],
+      cameras: { mode: "off", refreshSeconds: 5 },
+      alerts: { enabled: false, autoPopup: true }
+    })
+    compare(ctrl.needsPersistentBridge, false)
+    ctrl.stopIfIdle()
+    compare(ctrl.bridgeRunning, false)
+  }
+
+  function test_live_alert_handling_test_refusal_and_privileged_guardrails() {
+    ctrl.loadPreviewMock()
+    ctrl.bridgeRunning = true
+    var arrived = []
+    ctrl.alertArrived.connect(function(a) { arrived = arrived.concat([a]) })
+
+    // Test alert must refuse action execution even if an action payload was attached.
+    verify(ctrl.handleBridgeEvent({
+      protocolVersion: 1,
+      generation: ctrl.generation,
+      ev: "alert",
+      alert: {
+        id: "test-1",
+        kind: "doorbell",
+        uid: "system:test_alert",
+        title: "Front Doorbell",
+        room: "Entryway",
+        message: "test",
+        ts: "2027-01-02T11:38:21Z",
+        isTest: true,
+        action: {
+          label: "Unlock",
+          targetUid: "demo:front_door_lock",
+          patch: { locked: false },
+          sceneUid: "",
+          privileged: true
+        }
+      }
+    }))
+    compare(ctrl.alertSeq, 1)
+    compare(arrived.length, 1)
+    compare(ctrl.activeAlert.isTest, true)
+    compare(ctrl.runAlertAction(ctrl.activeAlert), false)
+    compare(ctrl.runAlertAction({
+      isTest: true,
+      action: { label: "Unlock", targetUid: "demo:front_door_lock", patch: { locked: false }, privileged: true }
+    }), false)
+    compare(commands.length, 0)
+
+    // Live alert with privileged action must fail closed when sessionLocked and require two-step confirm when unlocked.
+    verify(ctrl.handleBridgeEvent({
+      protocolVersion: 1,
+      generation: ctrl.generation,
+      ev: "alert",
+      alert: {
+        id: "live-1",
+        kind: "doorbell",
+        uid: "demo:doorbell",
+        title: "Front Doorbell",
+        room: "Entryway",
+        message: "doorbell",
+        ts: "2027-01-02T11:39:00Z",
+        isTest: false,
+        action: {
+          label: "Unlock Front Door",
+          targetUid: "demo:front_door_lock",
+          patch: { locked: false },
+          sceneUid: "",
+          privileged: true
+        }
+      }
+    }))
+    compare(ctrl.alertSeq, 2)
+    compare(arrived.length, 2)
+
+    ctrl.sessionLocked = true
+    compare(ctrl.runAlertAction(ctrl.activeAlert), false)
+    compare(ctrl.errorCode, "errorSessionLocked")
+    compare(ctrl.pendingConfirmUid, "")
+    compare(commands.length, 0)
+
+    ctrl.sessionLocked = false
+    ctrl.errorCode = ""
+    compare(ctrl.runAlertAction(ctrl.activeAlert), false)
+    compare(ctrl.pendingConfirmUid, "demo:front_door_lock")
+    compare(commands.length, 0)
+
+    verify(ctrl.confirmPending())
+    compare(commands.length, 1)
+    compare(commands[0].op, "set_entity")
+    compare(commands[0].patch.locked, false)
+    compare(commands[0].source, "alert")
+
+    // Privileged scene alert action also fails closed when sessionLocked is true.
+    ctrl.sessionLocked = true
+    compare(ctrl.runAlertAction({
+      isTest: false,
+      action: { label: "Good Night", targetUid: "", patch: {}, sceneUid: "demo:scene_good_night", privileged: true }
+    }), false)
+    compare(ctrl.errorCode, "errorSessionLocked")
+    compare(commands.length, 1)
+
+    ctrl.dismissAlert()
+    compare(ctrl.activeAlert, null)
+
+    // triggerTestAlert sends op: "test_alert" in live mode and creates local isTest alert in preview mode.
+    verify(ctrl.triggerTestAlert(false))
+    compare(commands.length, 2)
+    compare(commands[1].op, "test_alert")
+    verify(ctrl.triggerTestAlert(true))
+    compare(commands.length, 2)
+    compare(ctrl.activeAlert.isTest, true)
+  }
 }

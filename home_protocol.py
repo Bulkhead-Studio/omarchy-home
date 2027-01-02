@@ -30,6 +30,7 @@ VALID_PROVIDER_KINDS = ("keel", "home_assistant")
 VALID_CONNECTION_MODES = ("on-demand", "persistent")
 VALID_GROUP_BY = ("favorites", "room", "domain")
 VALID_CAMERA_MODES = ("off", "scrypted-handoff", "stills")
+VALID_ALERT_ACTIONS = frozenset({"unlock", "lock", "open", "close", "on", "off", "trigger", "scene"})
 
 PRIVILEGED_DOMAINS = frozenset({"lock", "garage_door", "security_system"})
 ENVIRONMENTAL_DOMAINS = frozenset(
@@ -99,6 +100,55 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def is_ip_literal(host: str) -> bool:
+    h = (host or "").strip().strip("[]")
+    if not h:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def is_tailscale_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    return h.endswith(".ts.net") and len(h) > 7
+
+
+def tailscale_status() -> dict[str, Any] | None:
+    """Passively inspect local Tailscale daemon status (returns None when unavailable)."""
+    if not shutil.which("tailscale"):
+        return None
+    try:
+        res = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        import json as _json
+
+        data = _json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    self_node = data.get("Self") if isinstance(data.get("Self"), dict) else {}
+    dns = sanitize_text(str(self_node.get("DNSName") or "").rstrip("."), 120)
+    return {
+        "backendState": sanitize_text(data.get("BackendState") or "", 32),
+        "running": str(data.get("BackendState") or "") == "Running",
+        "selfDns": dns,
+    }
+
+
 def validate_resolved_ip(ip_str: str, *, require_loopback: bool = False) -> None:
     try:
         ip = ipaddress.ip_address(ip_str)
@@ -151,8 +201,17 @@ def xdg_config_home() -> Path:
     return Path(raw).expanduser() if raw else Path.home() / ".config"
 
 
+def xdg_state_home() -> Path:
+    raw = os.environ.get("XDG_STATE_HOME", "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".local" / "state"
+
+
 def default_config_path() -> Path:
     return xdg_config_home() / "omarchy" / "home.toml"
+
+
+def default_audit_path() -> Path:
+    return xdg_state_home() / "omarchy-home" / "audit.jsonl"
 
 
 def runtime_dir() -> Path:
@@ -256,8 +315,15 @@ class ProviderConfig:
         if self.kind == "keel" and is_plain and not is_loopback:
             raise HomeBridgeError(
                 "plaintextForbidden",
-                "Keel cleartext http:// is allowed only on loopback; use pinned https:// (:7421)",
+                "Keel cleartext http:// is allowed only on loopback; use pinned LAN https:// (:7421) or Tailscale HTTPS (*.ts.net)",
             )
+        if self.kind == "keel" and not is_plain and not pin:
+            host = (urlparse(origin).hostname or "").strip().lower()
+            if is_ip_literal(host):
+                raise HomeBridgeError(
+                    "invalidTlsPin",
+                    "Keel IP https:// requires a 64-hex ADR-056 tls_pin_sha256; omit pin only for Tailscale (*.ts.net) or CA-signed HTTPS hostnames",
+                )
         if self.kind == "home_assistant" and is_plain and not is_loopback and not self.allow_plaintext:
             raise HomeBridgeError(
                 "plaintextForbidden",
@@ -324,6 +390,11 @@ def default_config() -> dict[str, Any]:
             "mode": "off",
             "refresh_seconds": 5,
         },
+        "alerts": {
+            "enabled": False,
+            "auto_popup": True,
+        },
+        "alert_actions": [],
         "providers": [],
         "merge_rules": [],
     }
@@ -373,6 +444,35 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         cfg["cameras"]["mode"] = mode if mode in VALID_CAMERA_MODES else "off"
         refresh = int(cam_raw.get("refresh_seconds", 5))
         cfg["cameras"]["refresh_seconds"] = max(2, min(60, refresh))
+
+    alerts_raw = raw.get("alerts", {})
+    if isinstance(alerts_raw, dict):
+        cfg["alerts"]["enabled"] = bool(alerts_raw.get("enabled", False))
+        cfg["alerts"]["auto_popup"] = bool(alerts_raw.get("auto_popup", True))
+
+    alert_actions: list[dict[str, str]] = []
+    for a_raw in raw.get("alert_actions", []):
+        if not isinstance(a_raw, dict):
+            continue
+        match = sanitize_text(a_raw.get("match", ""), 128).strip()
+        target_uid = sanitize_text(a_raw.get("target_uid", ""), 128).strip()
+        action = str(a_raw.get("action", "")).strip().lower()
+        label = sanitize_text(a_raw.get("label", ""), 60).strip()
+        camera_id = sanitize_text(a_raw.get("camera_id", ""), 64).strip()
+        if not match or (action and action not in VALID_ALERT_ACTIONS):
+            continue
+        if not target_uid and not camera_id:
+            continue
+        alert_actions.append(
+            {
+                "match": match,
+                "label": label,
+                "target_uid": target_uid,
+                "action": action,
+                "camera_id": camera_id,
+            }
+        )
+    cfg["alert_actions"] = alert_actions[:64]
 
     providers: list[ProviderConfig] = []
     seen_ids: set[str] = set()
@@ -439,6 +539,28 @@ def serialize_config_toml(cfg: dict[str, Any]) -> str:
             f"refresh_seconds = {int(cam.get('refresh_seconds', 5))}",
         ]
     )
+
+    alerts = cfg.get("alerts") or {}
+    if alerts.get("enabled") or alerts.get("auto_popup") is False:
+        lines.extend(
+            [
+                "",
+                "[alerts]",
+                f"enabled = {'true' if alerts.get('enabled') else 'false'}",
+                f"auto_popup = {'true' if alerts.get('auto_popup', True) else 'false'}",
+            ]
+        )
+
+    for aa in cfg.get("alert_actions") or []:
+        lines.extend(["", "[[alert_actions]]", f"match = {_toml_str(aa['match'])}"])
+        if aa.get("label"):
+            lines.append(f"label = {_toml_str(aa['label'])}")
+        if aa.get("target_uid"):
+            lines.append(f"target_uid = {_toml_str(aa['target_uid'])}")
+        if aa.get("action"):
+            lines.append(f"action = {_toml_str(aa['action'])}")
+        if aa.get("camera_id"):
+            lines.append(f"camera_id = {_toml_str(aa['camera_id'])}")
 
     for p in cfg.get("providers") or []:
         prov = p if isinstance(p, ProviderConfig) else _parse_provider_raw(p)
@@ -511,6 +633,10 @@ def config_for_ui(cfg: dict[str, Any], keyring: "KeyringStore") -> dict[str, Any
         "cameras": {
             "mode": (cfg.get("cameras") or {}).get("mode", "off"),
             "refreshSeconds": int((cfg.get("cameras") or {}).get("refresh_seconds", 5)),
+        },
+        "alerts": {
+            "enabled": bool((cfg.get("alerts") or {}).get("enabled", False)),
+            "autoPopup": bool((cfg.get("alerts") or {}).get("auto_popup", True)),
         },
         "providers": providers_ui,
     }

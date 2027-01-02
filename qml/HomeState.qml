@@ -22,6 +22,11 @@ QtObject {
   property bool demoMode: false
   property string cameraMode: "off"
   property int cameraRefreshSeconds: 5
+  property bool alertsEnabled: false
+  property bool alertsAutoPopup: true
+  property var activeAlert: null
+  property int alertSeq: 0
+  signal alertArrived(var alert)
 
   property var providers: []
   property var providerStatus: ({})
@@ -42,6 +47,7 @@ QtObject {
 
   property string pendingConfirmUid: ""
   property var pendingPatch: null
+  property string pendingSource: "ui"
   property string settingsTag: ""
   property string discoverTag: ""
   signal settingsFinished(string operation, bool success)
@@ -54,6 +60,7 @@ QtObject {
   readonly property bool connected: phase === "connected"
   readonly property int activeCount: Model.countActiveEntities(entities)
   readonly property bool needsPersistentBridge: connectionMode === "persistent"
+    || alertsEnabled
     || (Array.isArray(barPinnedEntities) && barPinnedEntities.length > 0)
   readonly property bool showCamerasTab: cameraMode === "scrypted-handoff" || (cameraMode === "stills" && cameras.length > 0)
 
@@ -96,6 +103,8 @@ QtObject {
   function panelClosed() {
     openPanels = Math.max(0, openPanels - 1)
     pendingConfirmUid = ""
+    pendingPatch = null
+    pendingSource = "ui"
     if (openPanels === 0 && bridgeRunning && cameraMode === "stills") {
       cameraStills = ({})
       stillEpoch++
@@ -123,6 +132,9 @@ QtObject {
     var cam = cfg.cameras || {}
     cameraMode = (cam.mode === "scrypted-handoff" || cam.mode === "stills") ? cam.mode : "off"
     cameraRefreshSeconds = Math.max(2, Math.min(60, Number(cam.refreshSeconds || 5)))
+    var al = cfg.alerts || {}
+    alertsEnabled = Boolean(al.enabled)
+    alertsAutoPopup = al.autoPopup === undefined ? true : Boolean(al.autoPopup)
     if (needsPersistentBridge && configured && !bridgeRunning) {
       ensureBridgeStarted()
     }
@@ -160,10 +172,18 @@ QtObject {
         _deferredIpc = []
         for (var d = 0; d < pending.length; d++) {
           var job = pending[d]
-          if (job.kind === "toggle") toggleEntity(job.target, false)
-          else if (job.kind === "scene") activateScene(job.target)
+          if (job.kind === "toggle") toggleEntity(job.target, false, "ipc")
+          else if (job.kind === "scene") activateScene(job.target, "ipc")
         }
       }
+      return true
+    }
+    if (kind === "alert") {
+      var clean = Model.sanitizeAlert(ev.alert)
+      if (!clean) return false
+      activeAlert = clean
+      alertSeq++
+      alertArrived(clean)
       return true
     }
     if (kind === "discovered") {
@@ -208,9 +228,56 @@ QtObject {
     return null
   }
 
-  function setEntity(uid, patch, confirmed) {
+  function dismissAlert() {
+    activeAlert = null
+  }
+
+  function triggerTestAlert(localPreview) {
+    if (localPreview) {
+      var local = Model.sanitizeAlert({
+        id: "preview:test_alert:" + String(alertSeq + 1),
+        kind: "doorbell",
+        uid: "system:test_alert",
+        title: "Front Doorbell",
+        room: "Entryway",
+        message: "test",
+        ts: new Date().toISOString(),
+        isTest: true
+      })
+      if (local) {
+        activeAlert = local
+        alertSeq++
+        alertArrived(local)
+      }
+      return true
+    }
+    sendCommand({ op: "test_alert" })
+    return true
+  }
+
+  function runAlertAction(alert) {
+    if (!alert || alert.isTest || !alert.action) return false
+    var act = alert.action
+    if (act.privileged && sessionLocked) {
+      errorCode = "errorSessionLocked"
+      return false
+    }
+    if (act.sceneUid) {
+      return activateScene(act.sceneUid, "alert")
+    }
+    if (act.targetUid) {
+      if (act.patch && act.patch.trigger) {
+        return toggleEntity(act.targetUid, false, "alert")
+      }
+      return setEntity(act.targetUid, act.patch || ({}), false, "alert")
+    }
+    return false
+  }
+
+  function setEntity(uid, patch, confirmed, source) {
     var ent = findEntity(uid)
     if (!ent) return false
+    var src = String(source || "ui")
     if (!ent.controllable || ent.readOnly || ent.nativeHkOnly || !ent.reachable) {
       errorCode = "errorNativeHkOnly"
       return false
@@ -222,20 +289,24 @@ QtObject {
       }
       if (!confirmed) {
         pendingPatch = patch
+        pendingSource = src
         pendingConfirmUid = ent.uid
         return false
       }
     }
     pendingConfirmUid = ""
-    sendCommand({ op: "set_entity", uid: ent.uid, patch: patch })
+    pendingPatch = null
+    pendingSource = "ui"
+    sendCommand({ op: "set_entity", uid: ent.uid, patch: patch, source: src })
     noticeKey = "noticeActionSent"
     noticeArg = ""
     return true
   }
 
-  function toggleEntity(uid, confirmed) {
+  function toggleEntity(uid, confirmed, source) {
     var ent = findEntity(uid)
     if (!ent) return false
+    var src = String(source || "ui")
     var dom = String(ent.domain || "")
     var st = ent.state || {}
     if (!ent.controllable || ent.readOnly || ent.nativeHkOnly || !ent.reachable) return false
@@ -246,41 +317,45 @@ QtObject {
       }
       if (ent.privileged && !confirmed) {
         pendingPatch = null
+        pendingSource = src
         pendingConfirmUid = ent.uid
         return false
       }
       pendingConfirmUid = ""
-      sendCommand({ op: "trigger_entity", uid: ent.uid, button: 1, press: "single" })
+      pendingPatch = null
+      pendingSource = "ui"
+      sendCommand({ op: "trigger_entity", uid: ent.uid, button: 1, press: "single", source: src })
       noticeKey = "noticeActionSent"
       return true
     }
-    if (dom === "lock") return setEntity(ent.uid, { locked: !Boolean(st.locked) }, confirmed)
-    if (dom === "cover" || dom === "garage_door") return setEntity(ent.uid, { action: st.open ? "close" : "open" }, confirmed)
-    if (dom === "media_player" && ent.rawKind !== "television") return setEntity(ent.uid, { playing: !Boolean(st.playing) }, confirmed)
-    return setEntity(ent.uid, { on: !Boolean(st.on) }, confirmed)
+    if (dom === "lock") return setEntity(ent.uid, { locked: !Boolean(st.locked) }, confirmed, src)
+    if (dom === "cover" || dom === "garage_door") return setEntity(ent.uid, { action: st.open ? "close" : "open" }, confirmed, src)
+    if (dom === "media_player" && ent.rawKind !== "television") return setEntity(ent.uid, { playing: !Boolean(st.playing) }, confirmed, src)
+    return setEntity(ent.uid, { on: !Boolean(st.on) }, confirmed, src)
   }
 
   function confirmPending() {
     if (!pendingConfirmUid) return false
-    return pendingPatch ? setEntity(pendingConfirmUid, pendingPatch, true)
-                        : toggleEntity(pendingConfirmUid, true)
+    var src = pendingSource || "ui"
+    return pendingPatch ? setEntity(pendingConfirmUid, pendingPatch, true, src)
+                        : toggleEntity(pendingConfirmUid, true, src)
   }
 
   function ipcToggleEntity(uid) {
-    if (findEntity(uid)) return toggleEntity(uid, false)
+    if (findEntity(uid)) return toggleEntity(uid, false, "ipc")
     _deferredIpc = _deferredIpc.concat([{ kind: "toggle", target: String(uid || "") }])
     ensureBridgeStarted()
     return true
   }
 
   function ipcActivateScene(sceneUidOrName) {
-    if (activateScene(sceneUidOrName)) return true
+    if (activateScene(sceneUidOrName, "ipc")) return true
     _deferredIpc = _deferredIpc.concat([{ kind: "scene", target: String(sceneUidOrName || "") }])
     ensureBridgeStarted()
     return true
   }
 
-  function activateScene(sceneUidOrName) {
+  function activateScene(sceneUidOrName, source) {
     var target = String(sceneUidOrName || "")
     var sc = null
     for (var i = 0; i < scenes.length; i++) {
@@ -294,18 +369,18 @@ QtObject {
       errorCode = "errorSessionLocked"
       return false
     }
-    sendCommand({ op: "activate_scene", uid: sc.uid })
+    sendCommand({ op: "activate_scene", uid: sc.uid, source: String(source || "ui") })
     noticeKey = "noticeSceneActivated"
     noticeArg = Model.sanitizePlainText(sc.name, 48)
     return true
   }
 
-  function setGuestMode(active, ttlMinutes) {
+  function setGuestMode(active, ttlMinutes, source) {
     if (sessionLocked) {
       errorCode = "errorSessionLocked"
       return false
     }
-    var cmd = { op: "set_guest_mode", active: Boolean(active) }
+    var cmd = { op: "set_guest_mode", active: Boolean(active), source: String(source || "ui") }
     if (ttlMinutes !== undefined && ttlMinutes !== null && Number(ttlMinutes) > 0) {
       cmd.ttlMinutes = Number(ttlMinutes)
     }

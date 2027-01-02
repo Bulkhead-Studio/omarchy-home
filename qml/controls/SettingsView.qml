@@ -10,6 +10,7 @@ Column {
   required property var ctrl
   required property var strings
   property QtObject bar: null
+  property bool preview: false
   property string mode: ""
   property string issue: ""
   property string confirm: ""
@@ -62,7 +63,7 @@ Column {
     if (!original && ctrl.providers.some(p => p.id === id)) { issue = "duplicateId"; return }
     if (!/^\d{1,3}$/.test(priorityField.text.trim())) { issue = "invalidPriority"; return }
     if (!Model.isValidUrlDraft(url) || (local && !Model.isValidUrlDraft(local))) { issue = "errorInvalidUrl"; return }
-    if (!ha && (!Model.isValidTlsPinDraft(pin) || (url.startsWith("https://") && !pin))) { issue = "errorInvalidTlsPin"; return }
+    if (!ha && (!Model.isValidTlsPinDraft(pin) || (Model.keelRequiresTlsPin(url) && !pin))) { issue = "errorInvalidTlsPin"; return }
     var secret = tokenField.text.trim()
     if (!oauth && !secret && !savedToken) { issue = "missingToken"; return }
     var prov = Object.assign({}, original || {}, {
@@ -267,6 +268,46 @@ Column {
       Column {
         Layout.fillWidth: true
         spacing: Style.space(3)
+        Heading { text: view.strings.t("sectionAlerts") }
+        Hint { text: view.strings.t("alertsHint") }
+      }
+      ToggleSwitch {
+        checked: view.ctrl.alertsEnabled
+        trackHeight: Style.space(18)
+        onToggled: view.ctrl.savePreferences({ alerts: { enabled: !view.ctrl.alertsEnabled } })
+      }
+    }
+    RowLayout {
+      width: parent.width
+      visible: view.ctrl.alertsEnabled
+      spacing: Style.space(8)
+      HomeLabel {
+        Layout.fillWidth: true
+        font.pixelSize: Style.font.bodySmall
+        color: view.dim
+        wrapMode: Text.WordWrap
+        text: view.strings.t("alertsAutoPopup")
+      }
+      ToggleSwitch {
+        checked: view.ctrl.alertsAutoPopup
+        trackHeight: Style.space(16)
+        onToggled: view.ctrl.savePreferences({ alerts: { autoPopup: !view.ctrl.alertsAutoPopup } })
+      }
+      Button {
+        text: view.strings.t("btnTestAlert")
+        fontSize: Style.font.bodySmall
+        foreground: view.accent
+        bordered: true
+        focusable: true
+        onClicked: view.ctrl.triggerTestAlert(view.preview)
+      }
+    }
+    PanelSeparator {}
+    RowLayout {
+      width: parent.width
+      Column {
+        Layout.fillWidth: true
+        spacing: Style.space(3)
         Heading { text: view.strings.t("sectionDemo") }
         Hint { text: view.strings.t("demoHint") }
       }
@@ -309,10 +350,21 @@ Column {
       id: urlField
       width: parent.width
       label: view.strings.t("labelUrl")
-      hint: view.ha ? "https://ha.example" : "https://192.0.2.10:7421"
+      hint: view.ha ? "https://ha.your-tailnet.ts.net" : "https://keel.your-tailnet.ts.net"
       onTextChanged: view.clearSecrets()
     }
-    Field { id: pinField; width: parent.width; visible: !view.ha; label: view.strings.t("labelTlsPin") }
+    Hint {
+      visible: Model.isTailscaleHost(urlField.text)
+      text: view.strings.t("tailscaleHint")
+      color: view.accent
+    }
+    Field {
+      id: pinField
+      width: parent.width
+      visible: !view.ha
+      label: view.strings.t("labelTlsPinOptional")
+      hint: view.strings.t("hintTlsPin")
+    }
     Field { id: localField; width: parent.width; visible: view.ha; label: view.strings.t("labelLocalUrl") }
     Field { id: ssidField; width: parent.width; visible: view.ha; label: view.strings.t("labelTrustedSsids") }
     RowLayout {

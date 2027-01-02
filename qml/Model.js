@@ -35,6 +35,16 @@ var DOMAIN_GLYPHS = {
   scene: "\u{F0068}"
 }
 
+var ALERT_GLYPHS = {
+  doorbell: "\u{F009A}",
+  safety: "\u{F0026}",
+  security: "\u{F068A}"
+}
+
+function alertGlyph(kind) {
+  return ALERT_GLYPHS[String(kind || "")] || ALERT_GLYPHS.safety
+}
+
 function sanitizePlainText(value, maxLen) {
   var limit = maxLen > 0 ? maxLen : 80
   if (value === undefined || value === null) return ""
@@ -71,6 +81,127 @@ function isValidTlsPinDraft(raw) {
   if (text.toLowerCase().indexOf("sha256:") === 0) text = text.slice(7)
   var hex = text.replace(/:/g, "")
   return /^[0-9a-fA-F]{64}$/.test(hex)
+}
+
+function _extractHost(raw) {
+  var text = String(raw || "").trim()
+  if (!text) return ""
+  var m = text.match(/^https?:\/\/(\[[^\]]+\]|[^/:?#\s]+)(?::\d{1,5})?(?:\/.*)?$/i)
+  if (m) return m[1].toLowerCase()
+  if (text.indexOf("://") !== -1) return ""
+  if (text.charAt(0) === "[") {
+    var end = text.indexOf("]")
+    return end > 1 ? text.slice(0, end + 1).toLowerCase() : ""
+  }
+  var slash = text.indexOf("/")
+  var bare = slash >= 0 ? text.slice(0, slash) : text
+  if (bare.indexOf(":") !== -1 && bare.indexOf(":") === bare.lastIndexOf(":")) {
+    bare = bare.slice(0, bare.indexOf(":"))
+  }
+  return bare.toLowerCase()
+}
+
+function isIpLiteral(url) {
+  var host = _extractHost(url)
+  if (!host) return false
+  if (host.charAt(0) === "[" && host.charAt(host.length - 1) === "]") {
+    var inner = host.slice(1, -1)
+    return inner.indexOf(":") !== -1 && /^[0-9a-f:.]+$/i.test(inner)
+  }
+  if (host.indexOf(":") !== -1) {
+    return /^[0-9a-f:.]+$/i.test(host)
+  }
+  var parts = host.split(".")
+  if (parts.length !== 4) return false
+  for (var i = 0; i < 4; i++) {
+    if (!/^\d{1,3}$/.test(parts[i])) return false
+    var n = Number(parts[i])
+    if (n < 0 || n > 255) return false
+  }
+  return true
+}
+
+function isTailscaleHost(url) {
+  var host = _extractHost(url).replace(/\.$/, "")
+  if (!host || host.length <= 7 || isIpLiteral(host)) return false
+  return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/.test(host)
+}
+
+function keelRequiresTlsPin(url) {
+  var text = String(url || "").trim()
+  if (!/^https:\/\//i.test(text)) return false
+  return isIpLiteral(text)
+}
+
+function _sanitizeSnapshotPath(rawPath, runtimeDir) {
+  if (typeof rawPath !== "string") return ""
+  var p = rawPath.trim()
+  if (!p || p.length > 512) return ""
+  if (p.charAt(0) !== "/") return ""
+  if (p.indexOf("..") !== -1 || p.indexOf("\\") !== -1) return ""
+  if (/[\x00-\x1f\x7f?#<>]/.test(p)) return ""
+  if (!/\.(?:jpe?g|png|svg)$/i.test(p)) return ""
+  if (runtimeDir) {
+    var base = String(runtimeDir).replace(/\/+$/, "")
+    if (base && p.indexOf(base + "/") !== 0) return ""
+  }
+  return p
+}
+
+function _sanitizeAlertAction(raw) {
+  if (!raw || typeof raw !== "object") return null
+  var label = sanitizePlainText(raw.label, 60)
+  var targetUid = sanitizePlainText(raw.targetUid, 128)
+  var sceneUid = sanitizePlainText(raw.sceneUid, 128)
+  if (!label || (!targetUid && !sceneUid)) return null
+  var cleanPatch = {}
+  if (raw.patch && typeof raw.patch === "object" && !Array.isArray(raw.patch)) {
+    var allowedKeys = ["locked", "action", "on", "trigger", "mode"]
+    for (var i = 0; i < allowedKeys.length; i++) {
+      var k = allowedKeys[i]
+      if (raw.patch[k] === undefined) continue
+      var v = raw.patch[k]
+      if (typeof v === "boolean") cleanPatch[k] = v
+      else if (typeof v === "string") cleanPatch[k] = sanitizePlainText(v, 32)
+    }
+  }
+  return {
+    label: label,
+    targetUid: targetUid,
+    patch: cleanPatch,
+    sceneUid: sceneUid,
+    privileged: Boolean(raw.privileged)
+  }
+}
+
+function sanitizeAlert(raw, runtimeDir) {
+  if (!raw || typeof raw !== "object") return null
+  var id = sanitizePlainText(raw.id, 96)
+  var uid = sanitizePlainText(raw.uid, 128)
+  var title = sanitizePlainText(raw.title, 80)
+  if (!id && !uid && !title) return null
+  var kindRaw = String(raw.kind || "").trim().toLowerCase()
+  var kind = (kindRaw === "doorbell" || kindRaw === "safety" || kindRaw === "security") ? kindRaw : "safety"
+  var tsRaw = sanitizePlainText(raw.ts, 40)
+  var ts = (tsRaw && !isNaN(Date.parse(tsRaw))) ? tsRaw : ""
+  var camIdRaw = String(raw.cameraId || "").trim()
+  var cameraId = (/^[A-Za-z0-9._:-]{1,64}$/.test(camIdRaw) && camIdRaw.indexOf("..") === -1) ? camIdRaw : ""
+  var isTest = Boolean(raw.isTest)
+  return {
+    id: id || (uid || kind) + ":" + (ts || "now"),
+    kind: kind,
+    uid: uid,
+    title: title,
+    room: sanitizePlainText(raw.room, 60),
+    message: sanitizePlainText(raw.message, 120),
+    ts: ts,
+    isTest: isTest,
+    snapshotPath: _sanitizeSnapshotPath(raw.snapshotPath, runtimeDir),
+    cameraUid: sanitizePlainText(raw.cameraUid, 128),
+    cameraRoom: sanitizePlainText(raw.cameraRoom, 60),
+    cameraId: cameraId,
+    action: isTest ? null : _sanitizeAlertAction(raw.action)
+  }
 }
 
 function parseCsvList(raw, lowerCase) {
@@ -328,6 +459,7 @@ function buildPreviewMock() {
       hiddenEntities: [],
       barPinnedEntities: [],
       cameras: { mode: "scrypted-handoff", refreshSeconds: 5 },
+      alerts: { enabled: false, autoPopup: true },
       providers: [
         {
           id: "keel",

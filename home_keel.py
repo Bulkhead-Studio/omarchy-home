@@ -27,6 +27,7 @@ from home_protocol import (
     MAX_JSON_BYTES,
     HomeBridgeError,
     ProviderConfig,
+    is_ip_literal,
     is_loopback_host,
     normalize_tls_pin_sha256,
     sanitize_text,
@@ -93,8 +94,15 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         else:
+            if is_ip_literal(host):
+                raise HomeBridgeError(
+                    "invalidTlsPin",
+                    "Keel IP https:// requires a 64-hex ADR-056 tls_pin_sha256",
+                )
             ctx = ssl.create_default_context()
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
         super().__init__(host, port=port, timeout=timeout, context=ctx)
 
     def connect(self) -> None:

@@ -21,9 +21,11 @@ With **[Omarchy Scrypted](https://github.com/Bulkhead-Studio/omarchy-scrypted)**
 | Goal | Action |
 | --- | --- |
 | Try immediately | Click the Home bar icon, open **Settings** (`S`), and enable **Demo mode** to explore rooms, scenes, climate, locks, valves, media, and presence with no server. |
-| Connect Keel | Add a Keel `[[clients]]` (`role = "display"`) entry on your daemon, click **Discover** (or enter `https://192.0.2.10:7421`), paste the 64-hex ADR-056 TLS leaf pin and display bearer token. |
-| Connect Home Assistant | Click **Discover**, sign in via **1-click browser OAuth** (or paste a Long-Lived Access Token), and optionally configure a `local_url` guarded by `trusted_networks` Wi-Fi SSIDs. |
+| Connect Keel | Add a Keel `[[clients]]` (`role = "display"`) entry on your daemon, then use **Tailscale HTTPS** (`https://keel.your-tailnet.ts.net` — zero TLS pin needed) or LAN HTTPS (`https://192.0.2.10:7421`) with its 64-hex ADR-056 TLS leaf pin and display bearer token. |
+| Connect Home Assistant | Click **Discover** (or enter `https://ha.your-tailnet.ts.net` / your HTTPS URL), sign in via **1-click browser OAuth** (or paste a Long-Lived Access Token), and optionally configure a `local_url` guarded by `trusted_networks` Wi-Fi SSIDs. |
 | Run hybrid (Keel + HA) | Declare multiple `[[providers]]` in `~/.config/omarchy/home.toml` with `priority`, `include_domains`/`exclude_domains`, and `hm_uuid` deduplication. |
+| Control via CLI / agents | Run [bin/omarchy-home](bin/omarchy-home) (`inventory --json`, `set`, `toggle`, `scene`, `doctor`, `audit`, `connect`) or install the agent skill (`bin/omarchy-home skill install`). |
+| Doorbell & safety alerts | Enable `[alerts]` in Settings or `home.toml` for live doorbell, leak, smoke, CO, and security-alarm banners with optional `[[alert_actions]]` and room camera stills. |
 | Browse Rooms | Select a room to adjust brightness and temperature directly. Click a power icon to toggle, the tile body for details, or **All** for the complete list. Right-click a device to star it. Starred lights and thermostats take priority for direct controls. |
 | Edit a connection | Open **Settings** and select the provider. Leave the token blank to keep its saved credential at the same server address. **Add provider** opens a separate form. |
 | Check server health | In **Settings → Providers**, expand **Server health** under a connected provider. Each snapshot shows when Home fetched it. Select the provider name to edit its connection. |
@@ -31,6 +33,14 @@ With **[Omarchy Scrypted](https://github.com/Bulkhead-Studio/omarchy-scrypted)**
 | Open a camera | Choose **Scrypted** in Settings, then click a tile in **Cameras** or select it with the arrows and press `Enter`. Home uses the camera ID, so two cameras can share a name. An open PiP stays open and its tile shows whether it is playing, muted or paused. |
 
 ![Sample Home room controls](preview.png)
+
+### Tailscale HTTPS (zero-pin setup)
+
+Expose Keel or Home Assistant over `tailscale serve` and point Omarchy Home at `https://keel.your-tailnet.ts.net` or `https://ha.your-tailnet.ts.net`. CA-signed DNS hostnames (`*.ts.net` or public CA) verify against the system CA store with strict hostname checking and require **no** `tls_pin_sha256`. Direct LAN IP HTTPS for Keel (`https://192.0.2.10:7421`) continues to enforce a 64-hex ADR-056 leaf pin.
+
+### Opt-in Doorbell & Safety Alerts
+
+Live alerts are disabled by default (`[alerts] enabled = false`), keeping zero-idle `on-demand` mode untouched. When enabled, [bridge.py](bridge.py) reuses the active Keel SSE or Home Assistant WebSocket connection to surface doorbell presses, leak/smoke/CO/gas/moisture transitions, and triggered security alarms in [AlertBanner.qml](qml/controls/AlertBanner.qml). Add optional `[[alert_actions]]` rules to attach a one-click action (privileged locks/doors still require two-step confirmation and refuse execution while locked) and automatically pair a matching room camera still when `cameras.mode = "stills"`.
 
 ### Server health
 
@@ -71,22 +81,48 @@ group_by = "room"             # "favorites" | "room" | "domain"
 [cameras]
 mode = "off"                  # "off" | "scrypted-handoff" | "stills"
 
+[alerts]
+enabled = false               # opt-in live doorbell & safety alerts
+auto_popup = true
+
+[[alert_actions]]
+match = "keel:front_bell"     # exact entity UID or native ID
+label = "Unlock Front Door"
+target_uid = "keel:front_lock"
+action = "unlock"             # unlock | lock | open | close | on | off | trigger | scene
+
 [[providers]]
 id = "keel"
 kind = "keel"
 priority = 10
-url = "https://192.0.2.10:7421"
-tls_pin_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+url = "https://keel.your-tailnet.ts.net" # or LAN IP https://192.0.2.10:7421 + tls_pin_sha256
 
 [[providers]]
 id = "ha"
 kind = "home_assistant"
 priority = 20
-url = "https://ha.example"
+url = "https://ha.your-tailnet.ts.net"
 local_url = "https://192.0.2.20:8123"
 trusted_networks = ["HomeWiFi", "HomeWiFi-5G"]
 include_domains = ["media_player", "camera"]
 ```
+
+## Agent CLI, `SKILL.md`, and Audit Log
+
+Omarchy Home ships a pure-stdlib CLI ([bin/omarchy-home](bin/omarchy-home), backed by [home_cli.py](home_cli.py)) and an agent skill ([SKILL.md](skills/omarchy-home/SKILL.md)) sharing your declarative `home.toml` and `secret-tool` keyring:
+
+```sh
+bin/omarchy-home inventory --json
+bin/omarchy-home set keel:desk_lamp on brightness=80
+bin/omarchy-home toggle keel:desk_lamp
+bin/omarchy-home scene "Good Night" --yes
+bin/omarchy-home doctor
+bin/omarchy-home audit --limit 20
+bin/omarchy-home connect keel https://keel.your-tailnet.ts.net
+bin/omarchy-home skill install
+```
+
+`connect` reads tokens strictly from stdin (never argv), and privileged entities (`lock`, `garage_door`, `security_system`) require `--yes`. Every UI, IPC, alert, and CLI write is recorded in a bounded, secret-redacted local audit log at `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-home/audit.jsonl` (mode `0600`, rotates at 1 MiB, pre-dispatch `intent` before privileged writes; see [home_audit.py](home_audit.py)).
 
 ## Hotkeys and IPC
 
@@ -120,6 +156,7 @@ To clean up manually if removed without signing out:
 ```sh
 secret-tool clear service omarchy-home
 rm -rf "${XDG_RUNTIME_DIR:-/tmp}/omarchy-home"
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-home"
 rm -f ~/.config/omarchy/home.toml
 ```
 
